@@ -37,6 +37,15 @@ CATEGORIES = {
     "runes_single": "Руны: Отдельные руны",
 }
 
+EDITABLE_FIELD_LABELS = {
+    "name": "Название",
+    "price": "Цена (₽)",
+    "material": "Материал",
+    "meaning": "Значение",
+    "time": "Срок изготовления",
+    "photo": "Фото",
+}
+
 
 def escape_html(text):
   if text is None:
@@ -683,6 +692,17 @@ def handle_broadcast_decision(call):
 
 
 # --- АДМИНКА: УДАЛЕНИЕ И РЕДАКТИРОВАНИЕ ТОВАРА ---
+def send_or_edit_admin_prompt(chat_id, message_id, text, reply_markup=None):
+  try:
+    bot.edit_message_text(
+        text, chat_id, message_id, parse_mode="HTML", reply_markup=reply_markup
+    )
+  except Exception:
+    bot.send_message(
+        chat_id, text, parse_mode="HTML", reply_markup=reply_markup
+    )
+
+
 @bot.callback_query_handler(
     func=lambda call: call.data.startswith("del_item_")
     and call.from_user.id == ADMIN_ID
@@ -694,10 +714,10 @@ def admin_delete_item(call):
     res = requests.delete(url, headers=HEADERS, timeout=10)
     if res.status_code in [200, 204]:
       bot.answer_callback_query(call.id, "🗑 Товар удален!")
-      bot.edit_message_text(
-          "✅ Товар успешно удален из каталога.",
+      send_or_edit_admin_prompt(
           call.message.chat.id,
           call.message.message_id,
+          "✅ Товар успешно удален из каталога.",
       )
       show_main_menu(call.message.chat.id, user_id=ADMIN_ID)
     else:
@@ -711,53 +731,55 @@ def admin_delete_item(call):
     and call.from_user.id == ADMIN_ID
 )
 def admin_edit_item_start(call):
-  item_id = call.data.replace("edit_item_", "")
+  item_id = call.data.replace("edit_item_", "", 1)
   bot.answer_callback_query(call.id)
   chat_id = call.message.chat.id
 
+  products = load_products()
+  item = products.get(item_id)
+  if not item:
+    bot.send_message(chat_id, "❌ Товар не найден в базе.")
+    return
+
   admin_states[chat_id] = {"step": "edit_field", "item_id": item_id}
 
-  markup = telebot.types.InlineKeyboardMarkup()
+  markup = telebot.types.InlineKeyboardMarkup(row_width=2)
   markup.add(
       telebot.types.InlineKeyboardButton(
           "📝 Название", callback_data=f"edit_field_name_{item_id}"
-      )
-  )
-  markup.add(
+      ),
       telebot.types.InlineKeyboardButton(
           "💵 Цена", callback_data=f"edit_field_price_{item_id}"
-      )
+      ),
   )
   markup.add(
       telebot.types.InlineKeyboardButton(
           "🧵 Материал", callback_data=f"edit_field_material_{item_id}"
-      )
-  )
-  markup.add(
+      ),
       telebot.types.InlineKeyboardButton(
           "🔮 Значение", callback_data=f"edit_field_meaning_{item_id}"
-      )
+      ),
   )
   markup.add(
       telebot.types.InlineKeyboardButton(
           "⏱ Срок", callback_data=f"edit_field_time_{item_id}"
-      )
-  )
-  markup.add(
+      ),
       telebot.types.InlineKeyboardButton(
           "🖼 Фото", callback_data=f"edit_field_photo_{item_id}"
-      )
+      ),
   )
   markup.add(
       telebot.types.InlineKeyboardButton("🔙 Отмена", callback_data="catalog")
   )
 
-  bot.edit_message_text(
-      "✏️ Что именно ты хочешь изменить в этом товаре?",
-      chat_id,
-      call.message.message_id,
-      reply_markup=markup,
+  text = (
+      f"✏️ <b>Редактирование товара:</b> {escape_html(item.get('name'))}\n"
+      f"💵 Цена: {escape_html(item.get('price'))} ₽\n"
+      f"🧵 Материал: {escape_html(item.get('material'))}\n"
+      f"⏱ Срок: {escape_html(item.get('time'))}\n\n"
+      f"Что именно ты хочешь изменить?"
   )
+  send_or_edit_admin_prompt(chat_id, call.message.message_id, text, markup)
 
 
 @bot.callback_query_handler(
@@ -766,30 +788,32 @@ def admin_edit_item_start(call):
 )
 def admin_edit_field_choose(call):
   bot.answer_callback_query(call.id)
-  parts = call.data.split("_")
-  field = parts[2]
-  item_id = parts[3]
-  chat_id = call.message.chat.id
+  # Формат: edit_field_<field>_<item_id>
+  rest = call.data.replace("edit_field_", "", 1)
+  if "_" not in rest:
+    return
+  field, item_id = rest.split("_", 1)
+  if field not in EDITABLE_FIELD_LABELS:
+    return
 
+  chat_id = call.message.chat.id
   admin_states[chat_id] = {
       "step": "save_edit",
       "item_id": item_id,
       "field": field,
   }
+  field_label = EDITABLE_FIELD_LABELS[field]
   if field == "photo":
-    bot.edit_message_text(
-        "📸 Пришли **новое фото** для этого товара:",
-        chat_id,
-        call.message.message_id,
-        parse_mode="Markdown",
+    text = (
+        "📸 Пришли <b>новое фото</b> для этого товара "
+        "(или напиши <code>/cancel</code> для отмены):"
     )
   else:
-    bot.edit_message_text(
-        f"✍️ Введи новое значение для поля **{field}**:",
-        chat_id,
-        call.message.message_id,
-        parse_mode="Markdown",
+    text = (
+        f"✍️ Введи новое значение для поля <b>{escape_html(field_label)}</b> "
+        f"(или напиши <code>/cancel</code> для отмены):"
     )
+  send_or_edit_admin_prompt(chat_id, call.message.message_id, text)
 
 
 @bot.message_handler(
@@ -800,6 +824,16 @@ def admin_edit_field_choose(call):
 )
 def admin_save_edited_field(message):
   chat_id = message.chat.id
+  if message.text and message.text.strip().lower() in ("/cancel", "отмена"):
+    clear_user_states(chat_id)
+    bot.send_message(
+        chat_id,
+        "Редактирование отменено.",
+        reply_markup=get_reply_markup(ADMIN_ID),
+    )
+    show_main_menu(chat_id, user_id=ADMIN_ID)
+    return
+
   state = admin_states[chat_id]
   item_id = state["item_id"]
   field = state["field"]
@@ -811,10 +845,14 @@ def admin_save_edited_field(message):
       bot.send_message(chat_id, "❌ Пришли именно картинку!")
       return
   else:
+    if not message.text or not message.text.strip():
+      bot.send_message(chat_id, "❌ Значение не может быть пустым.")
+      return
     val = message.text.strip()
     if field == "price":
+      cleaned = val.replace("₽", "").replace(" ", "")
       try:
-        val = int(val)
+        val = int(cleaned)
       except ValueError:
         bot.send_message(chat_id, "❌ Цена должна быть числом. Попробуй еще раз:")
         return
@@ -826,7 +864,7 @@ def admin_save_edited_field(message):
     if res.status_code in [200, 204]:
       bot.send_message(
           chat_id,
-          "✅ Товар успешно обновлен!",
+          "✅ Товар успешно обновлен! Остальные товары в базе не затронуты.",
           reply_markup=get_reply_markup(ADMIN_ID),
       )
     else:
