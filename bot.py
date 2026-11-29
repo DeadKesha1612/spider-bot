@@ -28,6 +28,7 @@ HEADERS = {
 user_carts = {}
 checkout_states = {}
 admin_states = {}
+channel_publish_states = {}
 
 CATEGORIES = {
     "bracelets": "Браслеты",
@@ -108,6 +109,26 @@ def load_products():
   except Exception as e:
     print(f"Ошибка загрузки из Supabase: {e}")
   return {}
+
+
+def get_category_items(products_dict, cat_key):
+  cat_items = []
+  target_cat = str(cat_key).strip().lower()
+  for item_id, item in products_dict.items():
+    if isinstance(item, dict):
+      item_cat = str(item.get("category", "")).strip().lower()
+      if (
+          item_cat == target_cat
+          or (target_cat == "bracelets" and "браслет" in item_cat)
+          or (
+              target_cat == "beads"
+              and ("бусин" in item_cat or "фигурк" in item_cat)
+          )
+          or (target_cat == "runes_set" and "runes_set" in item_cat)
+          or (target_cat == "runes_single" and "runes_single" in item_cat)
+      ):
+        cat_items.append((item_id, item))
+  return cat_items
 
 
 def upsert_user_to_db(user_obj, chat_id):
@@ -217,6 +238,8 @@ def clear_user_states(chat_id):
     del checkout_states[chat_id]
   if chat_id in admin_states:
     del admin_states[chat_id]
+  if chat_id in channel_publish_states:
+    del channel_publish_states[chat_id]
 
 
 def get_reply_markup(user_id):
@@ -226,6 +249,7 @@ def get_reply_markup(user_id):
   markup.add(telebot.types.KeyboardButton("🕷 Запустить Храм Паука"))
   if user_id == ADMIN_ID:
     markup.add(telebot.types.KeyboardButton("➕ Добавить товар"))
+    markup.add(telebot.types.KeyboardButton("📢 В канал"))
     markup.add(telebot.types.KeyboardButton("👥 Пользователи"))
   return markup
 
@@ -311,6 +335,299 @@ def handle_admin_users(message):
       parse_mode="HTML",
       disable_web_page_preview=True,
   )
+
+
+# --- АДМИНКА: ПУБЛИКАЦИЯ ТОВАРА ИЛИ ПОПОЛНЕНИЯ КАТЕГОРИИ В КАНАЛ ---
+def build_channel_post_text(item):
+  meaning_line = (
+      f"🔮 Значение: {escape_html(item.get('meaning'))}\n"
+      if item.get("meaning")
+      else ""
+  )
+  material_line = (
+      f"🧵 Материал: {escape_html(item.get('material'))}\n"
+      if item.get("material")
+      else ""
+  )
+  time_line = (
+      f"⏱ Срок изготовления: {escape_html(item.get('time'))}\n"
+      if item.get("time")
+      else ""
+  )
+  return (
+      f"🕸 <b>{escape_html(item.get('name', 'Товар'))}</b>\n\n"
+      f"{material_line}"
+      f"{meaning_line}"
+      f"💵 Цена: <b>{escape_html(item.get('price', 0))} ₽</b>\n"
+      f"{time_line}\n"
+      f"Оформить заказ можно в боте каталога."
+  )
+
+
+def build_category_restock_text(cat_key, cat_items):
+  cat_title = CATEGORIES.get(cat_key, cat_key)
+  lines = [
+      "🔥 <b>ПОПОЛНЕНИЕ В ХРАМЕ ПАУКА!</b>",
+      f"Категория: <b>{escape_html(cat_title)}</b>",
+      f"Позиций в каталоге: <b>{len(cat_items)}</b>\n",
+  ]
+  for idx, (_, item) in enumerate(cat_items[:25], 1):
+    name = escape_html(item.get("name", "Товар"))
+    price = escape_html(item.get("price", 0))
+    lines.append(f"{idx}. {name} — <b>{price} ₽</b>")
+  if len(cat_items) > 25:
+    lines.append(f"\n<i>...и ещё {len(cat_items) - 25} позиций в боте</i>")
+  lines.append("\nЗаглядывай в каталог, чтобы выбрать и заказать.")
+  return "\n".join(lines)
+
+
+def send_payload_to_channel(draft):
+  bot_username = bot.get_me().username
+  channel_markup = telebot.types.InlineKeyboardMarkup()
+  if bot_username:
+    channel_markup.add(
+        telebot.types.InlineKeyboardButton(
+            "🛒 Открыть каталог в боте", url=f"https://t.me/{bot_username}"
+        )
+    )
+  text = draft["text"]
+  photo = draft.get("photo")
+  if photo:
+    if len(text) <= 1024:
+      bot.send_photo(
+          CHANNEL_USERNAME,
+          photo,
+          caption=text,
+          parse_mode="HTML",
+          reply_markup=channel_markup,
+      )
+    else:
+      bot.send_photo(CHANNEL_USERNAME, photo)
+      bot.send_message(
+          CHANNEL_USERNAME,
+          text,
+          parse_mode="HTML",
+          reply_markup=channel_markup,
+      )
+  else:
+    bot.send_message(
+        CHANNEL_USERNAME,
+        text,
+        parse_mode="HTML",
+        reply_markup=channel_markup,
+    )
+
+
+@bot.message_handler(
+    func=lambda msg: msg.text == "📢 В канал" and msg.from_user.id == ADMIN_ID
+)
+def handle_admin_channel_menu(message):
+  chat_id = message.chat.id
+  clear_user_states(chat_id)
+  markup = telebot.types.InlineKeyboardMarkup(row_width=1)
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "📦 Выбрать товар", callback_data="chpub_mode_item"
+      ),
+      telebot.types.InlineKeyboardButton(
+          "📂 Пополнение категории", callback_data="chpub_mode_cat"
+      ),
+      telebot.types.InlineKeyboardButton(
+          "❌ Отмена", callback_data="chpub_cancel"
+      ),
+  )
+  bot.send_message(
+      chat_id,
+      "📢 <b>Публикация в канал</b> <code>@TheSpiderTemple</code>\n\n"
+      "Что отправим?",
+      parse_mode="HTML",
+      reply_markup=markup,
+  )
+
+
+@bot.callback_query_handler(
+    func=lambda call: call.data == "chpub_cancel"
+    and call.from_user.id == ADMIN_ID
+)
+def on_chpub_cancel(call):
+  bot.answer_callback_query(call.id, "Отменено")
+  clear_user_states(call.message.chat.id)
+  send_or_edit_admin_prompt(
+      call.message.chat.id, call.message.message_id, "Публикация отменена."
+  )
+
+
+@bot.callback_query_handler(
+    func=lambda call: call.data.startswith("chpub_mode_")
+    and call.from_user.id == ADMIN_ID
+)
+def on_chpub_mode(call):
+  bot.answer_callback_query(call.id)
+  chat_id = call.message.chat.id
+  mode = call.data.replace("chpub_mode_", "", 1)
+
+  if mode == "cat":
+    markup = telebot.types.InlineKeyboardMarkup(row_width=1)
+    for cat_key, cat_name in CATEGORIES.items():
+      markup.add(
+          telebot.types.InlineKeyboardButton(
+              f"📂 {cat_name}", callback_data=f"chpub_cat_{cat_key}"
+          )
+      )
+    markup.add(
+        telebot.types.InlineKeyboardButton(
+            "❌ Отмена", callback_data="chpub_cancel"
+        )
+    )
+    send_or_edit_admin_prompt(
+        chat_id,
+        call.message.message_id,
+        "Выбери категорию для поста о пополнении:",
+        markup,
+    )
+    return
+
+  products = load_products()
+  if not products:
+    send_or_edit_admin_prompt(
+        chat_id, call.message.message_id, "В базе пока нет товаров."
+    )
+    return
+
+  # Сохраняем короткие индексы в callback_data, чтобы не упереться в лимит 64 байта
+  ordered_ids = list(products.keys())[:30]
+  channel_publish_states[chat_id] = {"item_ids": ordered_ids}
+
+  markup = telebot.types.InlineKeyboardMarkup(row_width=1)
+  for idx, p_id in enumerate(ordered_ids):
+    item = products[p_id]
+    title = str(item.get("name") or f"#{p_id}")
+    price = item.get("price")
+    label = f"{title} — {price} ₽" if price is not None else title
+    markup.add(
+        telebot.types.InlineKeyboardButton(
+            label[:64], callback_data=f"chpub_pick_{idx}"
+        )
+    )
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "❌ Отмена", callback_data="chpub_cancel"
+      )
+  )
+  send_or_edit_admin_prompt(
+      chat_id,
+      call.message.message_id,
+      "Выбери товар для отправки в канал:",
+      markup,
+  )
+
+
+@bot.callback_query_handler(
+    func=lambda call: call.data.startswith("chpub_pick_")
+    and call.from_user.id == ADMIN_ID
+)
+def on_chpub_pick_item(call):
+  bot.answer_callback_query(call.id)
+  chat_id = call.message.chat.id
+  idx_str = call.data.replace("chpub_pick_", "", 1)
+  state = channel_publish_states.get(chat_id, {})
+  item_ids = state.get("item_ids") or []
+
+  if not idx_str.isdigit() or int(idx_str) >= len(item_ids):
+    bot.send_message(chat_id, "Список устарел, нажми «📢 В канал» заново.")
+    return
+
+  item_id = item_ids[int(idx_str)]
+  products = load_products()
+  item = products.get(item_id)
+  if not item:
+    bot.send_message(chat_id, "Товар не найден в базе.")
+    return
+
+  channel_publish_states[chat_id] = {
+      "text": build_channel_post_text(item),
+      "photo": item.get("photo"),
+  }
+  markup = telebot.types.InlineKeyboardMarkup(row_width=2)
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "✅ Отправить в канал", callback_data="chpub_confirm"
+      ),
+      telebot.types.InlineKeyboardButton(
+          "❌ Отмена", callback_data="chpub_cancel"
+      ),
+  )
+  preview = (
+      "<b>Предпросмотр поста:</b>\n\n"
+      f"{channel_publish_states[chat_id]['text']}"
+  )
+  bot.send_message(chat_id, preview, parse_mode="HTML", reply_markup=markup)
+
+
+@bot.callback_query_handler(
+    func=lambda call: call.data.startswith("chpub_cat_")
+    and call.from_user.id == ADMIN_ID
+)
+def on_chpub_pick_cat(call):
+  bot.answer_callback_query(call.id)
+  chat_id = call.message.chat.id
+  cat_key = call.data.replace("chpub_cat_", "", 1)
+
+  products = load_products()
+  cat_items = get_category_items(products, cat_key)
+  if not cat_items:
+    bot.send_message(chat_id, "В этой категории пока нет товаров.")
+    return
+
+  first_photo = next(
+      (it.get("photo") for _, it in cat_items if it.get("photo")), None
+  )
+  channel_publish_states[chat_id] = {
+      "text": build_category_restock_text(cat_key, cat_items),
+      "photo": first_photo,
+  }
+  markup = telebot.types.InlineKeyboardMarkup(row_width=2)
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "✅ Отправить в канал", callback_data="chpub_confirm"
+      ),
+      telebot.types.InlineKeyboardButton(
+          "❌ Отмена", callback_data="chpub_cancel"
+      ),
+  )
+  preview = (
+      "<b>Предпросмотр уведомления о пополнении:</b>\n\n"
+      f"{channel_publish_states[chat_id]['text']}"
+  )
+  bot.send_message(chat_id, preview, parse_mode="HTML", reply_markup=markup)
+
+
+@bot.callback_query_handler(
+    func=lambda call: call.data == "chpub_confirm"
+    and call.from_user.id == ADMIN_ID
+)
+def on_chpub_confirm(call):
+  chat_id = call.message.chat.id
+  draft = channel_publish_states.pop(chat_id, None)
+  if not draft or "text" not in draft:
+    bot.answer_callback_query(call.id, "Черновик не найден", show_alert=True)
+    return
+
+  try:
+    send_payload_to_channel(draft)
+    bot.answer_callback_query(call.id, "Отправлено!")
+    send_or_edit_admin_prompt(
+        chat_id,
+        call.message.message_id,
+        f"✅ Опубликовано в канале <code>{escape_html(CHANNEL_USERNAME)}</code>!",
+    )
+  except Exception as e:
+    bot.answer_callback_query(call.id, "Ошибка отправки", show_alert=True)
+    send_or_edit_admin_prompt(
+        chat_id,
+        call.message.message_id,
+        f"❌ Ошибка отправки в канал: <code>{escape_html(e)}</code>",
+    )
 
 
 def show_main_menu(chat_id, message_id=None, user_id=None):
@@ -788,7 +1105,6 @@ def admin_edit_item_start(call):
 )
 def admin_edit_field_choose(call):
   bot.answer_callback_query(call.id)
-  # Формат: edit_field_<field>_<item_id>
   rest = call.data.replace("edit_field_", "", 1)
   if "_" not in rest:
     return
@@ -965,22 +1281,7 @@ def view_category_item(call):
     index = int(parts[2])
 
   products = load_products()
-  cat_items = []
-  for item_id, item in products.items():
-    if isinstance(item, dict):
-      item_cat = str(item.get("category", "")).strip().lower()
-      target_cat = str(cat_key).strip().lower()
-      if (
-          item_cat == target_cat
-          or (target_cat == "bracelets" and "браслет" in item_cat)
-          or (
-              target_cat == "beads"
-              and ("бусин" in item_cat or "фигурк" in item_cat)
-          )
-          or (target_cat == "runes_set" and "runes_set" in item_cat)
-          or (target_cat == "runes_single" and "runes_single" in item_cat)
-      ):
-        cat_items.append((item_id, item))
+  cat_items = get_category_items(products, cat_key)
 
   markup = telebot.types.InlineKeyboardMarkup()
 
