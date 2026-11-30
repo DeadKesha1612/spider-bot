@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import uuid
@@ -338,46 +339,173 @@ def handle_admin_users(message):
 
 
 # --- АДМИНКА: ПУБЛИКАЦИЯ ТОВАРА ИЛИ ПОПОЛНЕНИЯ КАТЕГОРИИ В КАНАЛ ---
+def _stable_pick(seed_text, options):
+  if not options:
+    return ""
+  digest = hashlib.md5(str(seed_text).encode("utf-8")).hexdigest()
+  idx = int(digest[:8], 16) % len(options)
+  return options[idx]
+
+
+def _is_single_rune(item):
+  cat = str(item.get("category") or "").strip().lower()
+  name = str(item.get("name") or "").strip().lower()
+  return cat == "runes_single" or ("руна" in name and "набор" not in name)
+
+
+def _is_rune_set(item):
+  cat = str(item.get("category") or "").strip().lower()
+  name = str(item.get("name") or "").strip().lower()
+  return cat == "runes_set" or ("руны" in name and "набор" in name)
+
+
+def _build_item_hook(item):
+  seed = f"{item.get('name')}|{item.get('meaning')}|{item.get('material')}"
+  meaning = (item.get("meaning") or "").strip()
+
+  if _is_single_rune(item):
+    if meaning:
+      options = [
+          (
+              f"Когда нужен точный акцент под задачу — «{escape_html(meaning)}»"
+              " задаёт нужный вектор."
+          ),
+          (
+              "Ручная отливка с характером: смысл здесь завязан на"
+              f" «{escape_html(meaning)}»."
+          ),
+          (
+              "Штучная вещь с плотным смыслом — тема руны здесь про"
+              f" {escape_html(meaning.lower())}."
+          ),
+          (
+              "Хороший вариант, если хочется иметь под рукой символ с фокусом на"
+              f" «{escape_html(meaning)}»."
+          ),
+      ]
+    else:
+      options = [
+          "Ручная отливка с чёткой формой и живой фактурой.",
+          "Штучная работа из мастерской — без конвейерной штамповки.",
+          "Аккуратная ручная работа, которую приятно держать в руках.",
+      ]
+    return _stable_pick(seed, options)
+
+  if _is_rune_set(item):
+    options = [
+        "Цельный комплект для тех, кто берёт систему целиком, а не по кусочкам.",
+        "Готовый рунный набор ручной работы — и для практики, и для сильного подарка.",
+        "Собранный комплект в едином стиле — удобно, когда хочется всё и сразу.",
+    ]
+    return _stable_pick(seed, options)
+
+  options = [
+      "Сделано руками в мастерской — живая фактура и надёжное исполнение.",
+      "Практичная вещь на каждый день без лишней мишуры.",
+      "Удачный вариант, если хочется добавить в образ характер и деталь.",
+  ]
+  return _stable_pick(seed, options)
+
+
+def _build_item_customization_note(item):
+  seed = f"custom|{item.get('name')}|{item.get('category')}"
+  if _is_single_rune(item):
+    options = [
+        (
+            "💡 По запросу из руны можно сделать брелок: просверлим аккуратное"
+            " отверстие под шнур или поставим штифт."
+        ),
+        (
+            "💡 Хочешь носить как подвес или на ключах? Можем просверлить"
+            " отверстие под шнур либо поставить штифт."
+        ),
+        (
+            "💡 Если нужно сделать брелок — без проблем просверлим отверстие"
+            " для шнура или установим штифт."
+        ),
+    ]
+    return _stable_pick(seed, options)
+
+  if _is_rune_set(item):
+    return (
+        "💡 Если потребуется доработка под твои задачи — напиши при заказе,"
+        " обсудим детали."
+    )
+
+  return ""
+
+
+def _build_item_cta(item):
+  seed = f"cta|{item.get('name')}|{item.get('price')}"
+  options = [
+      "Приглянулась позиция — забирай в каталоге бота.",
+      "Посмотреть подробнее и оформить заказ можно в каталоге бота.",
+      "Если откликается — жми на кнопку ниже и оформляй в каталоге бота.",
+      "Заглядывай в каталоге бота, чтобы забронировать без лишней переписки.",
+  ]
+  return _stable_pick(seed, options)
+
+
 def build_channel_post_text(item):
-  meaning_line = (
-      f"🔮 Значение: {escape_html(item.get('meaning'))}\n"
-      if item.get("meaning")
-      else ""
-  )
-  material_line = (
-      f"🧵 Материал: {escape_html(item.get('material'))}\n"
-      if item.get("material")
-      else ""
-  )
-  time_line = (
-      f"⏱ Срок изготовления: {escape_html(item.get('time'))}\n"
-      if item.get("time")
-      else ""
-  )
-  return (
-      f"🕸 <b>{escape_html(item.get('name', 'Товар'))}</b>\n\n"
-      f"{material_line}"
-      f"{meaning_line}"
-      f"💵 Цена: <b>{escape_html(item.get('price', 0))} ₽</b>\n"
-      f"{time_line}\n"
-      f"Оформить заказ можно в боте каталога."
-  )
+  name = escape_html(item.get("name", "Товар"))
+  hook = _build_item_hook(item)
+  custom_note = _build_item_customization_note(item)
+  cta = _build_item_cta(item)
+
+  lines = [f"🕸 <b>{name}</b>", f"<i>{hook}</i>", ""]
+  if item.get("material"):
+    lines.append(f"🧵 Материал: {escape_html(item.get('material'))}")
+  if item.get("meaning"):
+    lines.append(f"🔮 Значение: {escape_html(item.get('meaning'))}")
+  lines.append(f"💵 Цена: <b>{escape_html(item.get('price', 0))} ₽</b>")
+  if item.get("time"):
+    lines.append(f"⏱ Срок изготовления: {escape_html(item.get('time'))}")
+
+  if custom_note:
+    lines.append(f"\n{custom_note}")
+  lines.append(f"\n{cta}")
+  return "\n".join(lines)
 
 
 def build_category_restock_text(cat_key, cat_items):
   cat_title = CATEGORIES.get(cat_key, cat_key)
-  lines = [
+  seed = f"restock|{cat_key}|{len(cat_items)}"
+
+  headers = [
       "🔥 <b>ПОПОЛНЕНИЕ В ХРАМЕ ПАУКА!</b>",
-      f"Категория: <b>{escape_html(cat_title)}</b>",
-      f"Позиций в каталоге: <b>{len(cat_items)}</b>\n",
+      "🕸 <b>СВЕЖЕЕ ПОПОЛНЕНИЕ В МАСТЕРСКОЙ</b>",
+      "⚡ <b>ОБНОВИЛИ НАЛИЧИЕ В ХРАМЕ ПАУКА</b>",
+  ]
+  intros = [
+      f"Подвезли позиции в раздел <b>{escape_html(cat_title)}</b> — можно выбирать.",
+      f"В категории <b>{escape_html(cat_title)}</b> снова есть из чего выбрать.",
+      f"Дополнили раздел <b>{escape_html(cat_title)}</b> новыми позициями.",
+  ]
+  outros = [
+      "Выбрать и оформить заказ удобнее всего в каталоге бота.",
+      "Открывай каталог бота, смотри детали и забирай своё.",
+      "Все позиции уже ждут в каталоге бота.",
+  ]
+
+  lines = [
+      _stable_pick(seed + "|h", headers),
+      _stable_pick(seed + "|i", intros),
+      f"Позиций в разделе: <b>{len(cat_items)}</b>\n",
   ]
   for idx, (_, item) in enumerate(cat_items[:25], 1):
     name = escape_html(item.get("name", "Товар"))
     price = escape_html(item.get("price", 0))
     lines.append(f"{idx}. {name} — <b>{price} ₽</b>")
   if len(cat_items) > 25:
-    lines.append(f"\n<i>...и ещё {len(cat_items) - 25} позиций в боте</i>")
-  lines.append("\nЗаглядывай в каталог, чтобы выбрать и заказать.")
+    lines.append(f"\n<i>...и ещё {len(cat_items) - 25} позиций в каталоге бота</i>")
+
+  if cat_key == "runes_single":
+    lines.append(
+        "\n💡 <i>Под любую руну при необходимости делаем отверстие под шнур"
+        " или ставим штифт под брелок.</i>"
+    )
+
+  lines.append(f"\n{_stable_pick(seed + '|o', outros)}")
   return "\n".join(lines)
 
 
@@ -494,7 +622,6 @@ def on_chpub_mode(call):
     )
     return
 
-  # Сохраняем короткие индексы в callback_data, чтобы не упереться в лимит 64 байта
   ordered_ids = list(products.keys())[:30]
   channel_publish_states[chat_id] = {"item_ids": ordered_ids}
 
@@ -950,7 +1077,7 @@ def handle_broadcast_decision(call):
       f"{meaning_line}"
       f"💵 Цена: {item.get('price')} ₽\n"
       f"⏱ Срок изготовления: {item.get('time')}\n\n"
-      f"Заглядывай в бота, чтобы оформить заказ!"
+      f"Заглядывай в каталог бота, чтобы оформить заказ!"
   )
 
   bot_username = bot.get_me().username
@@ -990,7 +1117,8 @@ def handle_broadcast_decision(call):
     try:
       client_msg = (
           f"🔥 **Пополнение в Храме Паука!**\n\nДоступна новинка:"
-          f" *{item.get('name')}* ({item.get('price')} ₽).\nЗацени в каталоге!"
+          f" *{item.get('name')}* ({item.get('price')} ₽).\nЗацени в каталоге"
+          " бота!"
       )
       bot.send_message(int(uid), client_msg, parse_mode="Markdown")
       success_count += 1
