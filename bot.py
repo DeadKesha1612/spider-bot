@@ -2,11 +2,12 @@ import hashlib
 import json
 import os
 import uuid
-from flask import Flask, request
 import requests
 import telebot
 
-TOKEN = os.environ.get("BOT_TOKEN", "9263601739:AAFhakRpWA0uOrev0vQ7TRRk2iFLOMdn5Y8")
+TOKEN = os.environ.get(
+    "BOT_TOKEN", "9263601739:AAF3oLka_Q_t319WpQEtM5WmvgMaSdO1p9s"
+)
 bot = telebot.TeleBot(TOKEN)
 
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "5393257255"))
@@ -58,6 +59,13 @@ def escape_html(text):
       .replace("<", "&lt;")
       .replace(">", "&gt;")
   )
+
+
+def reset_menu_button():
+  try:
+    bot.set_chat_menu_button(menu_button=telebot.types.MenuButtonCommands())
+  except Exception as e:
+    print(f"Ошибка сброса кнопки меню: {e}")
 
 
 def format_customer_html(user_info, chat_id):
@@ -1757,31 +1765,9 @@ def mark_order_ready(call):
     print(f"Ошибка изменения кнопки у админа: {e}")
 
 
-# --- FLASK СЕРВЕР ДЛЯ ВЕБХУКОВ ---
-app = Flask(__name__)
-
-
-@app.route(f"/{TOKEN}", methods=["POST"])
-def webhook():
-  if request.headers.get("content-type") == "application/json":
-    json_string = request.get_data().decode("utf-8")
-    update = telebot.types.Update.de_json(json_string)
-    bot.process_new_updates([update])
-    return "!", 200
-  else:
-    return "Invalid", 403
-
-
-@app.route("/")
-def index():
-  return "Bot is running on Webhook!"
-
-
+# --- ЗАПУСК НА VPS БЕЗ RENDER ---
 if __name__ == "__main__":
-  WEBHOOK_URL = f"https://thespidertemplebot.onrender.com/{TOKEN}"
   bot.remove_webhook()
-  bot.set_webhook(url=WEBHOOK_URL)
-  print(f"Вебхук автоматически установлен на: {WEBHOOK_URL}")
-
-  port = int(os.environ.get("PORT", 10000))
-  app.run(host="0.0.0.0", port=port)
+  reset_menu_button()
+  print("Бот Храм Паука запущен в режиме polling...")
+  bot.infinity_polling(skip_pending=True, timeout=20, long_polling_timeout=20)
