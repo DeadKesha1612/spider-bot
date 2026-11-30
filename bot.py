@@ -1,7 +1,12 @@
 import hashlib
 import json
 import os
+import random
+import threading
+import time
+from datetime import datetime
 import uuid
+from zoneinfo import ZoneInfo
 import requests
 import telebot
 
@@ -12,6 +17,7 @@ bot = telebot.TeleBot(TOKEN)
 
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "5393257255"))
 CHANNEL_USERNAME = os.environ.get("CHANNEL_USERNAME", "@TheSpiderTemple")
+LOCAL_TZ = ZoneInfo(os.environ.get("BOT_TIMEZONE", "Asia/Yekaterinburg"))
 
 SUPABASE_URL = os.environ.get(
     "SUPABASE_URL", "https://cztrrtvajptalfjdfpmy.supabase.co"
@@ -515,6 +521,169 @@ def build_category_restock_text(cat_key, cat_items):
 
   lines.append(f"\n{_stable_pick(seed + '|o', outros)}")
   return "\n".join(lines)
+
+
+# --- АВТОПОСТИНГ В 17:00 (UTC+5) БЕЗ ПОВТОРОВ (1-3 ТОВАРА) ---
+def get_posted_product_ids():
+  try:
+    url = f"{SUPABASE_URL}/rest/v1/channel_posted_products?select=product_id"
+    resp = requests.get(url, headers=HEADERS, timeout=10)
+    if resp.status_code == 200:
+      return {str(row.get("product_id")) for row in resp.json() if row.get("product_id")}
+  except Exception as e:
+    print(f"Ошибка загрузки истории постов канала: {e}")
+  return set()
+
+
+def mark_products_as_posted(product_ids):
+  if not product_ids:
+    return
+  try:
+    url = f"{SUPABASE_URL}/rest/v1/channel_posted_products"
+    payload = [{"product_id": str(pid)} for pid in product_ids]
+    requests.post(url, headers=HEADERS, json=payload, timeout=10)
+  except Exception as e:
+    print(f"Ошибка записи истории постов канала: {e}")
+
+
+def get_unposted_products_list():
+  products = load_products()
+  posted_ids = get_posted_product_ids()
+  unposted = []
+  for p_id, item in products.items():
+    if str(p_id) not in posted_ids and isinstance(item, dict):
+      copied = dict(item)
+      copied["id"] = p_id
+      unposted.append(copied)
+  return unposted
+
+
+def choose_auto_batch(unposted):
+  total_left = len(unposted)
+  if total_left <= 0:
+    return [], 0
+
+  # Растягиваем запас: чем меньше осталось, тем чаще берём по 1-2 позиции
+  if total_left >= 10:
+    batch_size = random.choice([2, 3])
+  elif total_left >= 4:
+    batch_size = random.choice([1, 2])
+  else:
+    batch_size = 1
+
+  batch_size = min(batch_size, total_left)
+  batch = random.sample(unposted, k=batch_size)
+  remaining_after = total_left - len(batch)
+
+  # Примерный запас постов/дней с учётом плавающего размера (1-3 шт., в среднем ~2)
+  if remaining_after <= 0:
+    approx_days = 0
+  elif remaining_after >= 10:
+    approx_days = max(1, round(remaining_after / 2.2))
+  else:
+    approx_days = max(1, round(remaining_after / 1.5))
+
+  return batch, approx_days
+
+
+def build_auto_digest_text(batch):
+  if len(batch) == 1:
+    return build_channel_post_text(batch[0])
+
+  seed = "|".join(str(it.get("name") or "") for it in batch)
+  intros = [
+      "Собрал подборку из мастерской — разные акценты на выбор:",
+      "Несколько позиций из актуального наличия в Храме Паука:",
+      "Живая подборка из мастерской — смотри, что ближе под задачу:",
+  ]
+  outros = [
+      "Каждая позиция есть в каталоге бота — заглядывай, смотри детали и оформляй заказ.",
+      "Выбрать и забрать можно через каталог бота — без лишней суеты.",
+      "Смотри подробности и оформляй заказ в каталоге бота.",
+  ]
+
+  lines = [
+      "🕸 <b>ПОДБОРКА ИЗ ХРАМА ПАУКА</b>",
+      f"<i>{escape_html(_stable_pick(seed + '|i', intros))}</i>\n",
+  ]
+
+  has_single_rune = False
+  for idx, item in enumerate(batch, 1):
+    name = escape_html(item.get("name", "Товар"))
+    price = escape_html(item.get("price", 0))
+    meaning = (item.get("meaning") or "").strip()
+    material = (item.get("material") or "").strip()
+    time_val = (item.get("time") or "").strip()
+
+    if _is_single_rune(item):
+      has_single_rune = True
+
+    entry = f"{idx}. <b>{name}</b> — <b>{price} ₽</b>"
+    if meaning:
+      entry += f"\n   🔮 <i>{escape_html(meaning)}</i>"
+    if material:
+      entry += f"\n   🧵 {escape_html(material)}"
+    if time_val:
+      entry += f"\n   ⏱ Срок: {escape_html(time_val)}"
+    lines.append(entry)
+
+  if has_single_rune:
+    lines.append(
+        "\n💡 <i>Под отдельные руны по запросу делаем отверстие под шнур или"
+        " ставим штифт под брелок.</i>"
+    )
+
+  lines.append(f"\n{escape_html(_stable_pick(seed + '|o', outros))}")
+  return "\n".join(lines)
+
+
+def run_daily_channel_autopost():
+  unposted = get_unposted_products_list()
+  if not unposted:
+    try:
+      bot.send_message(
+          ADMIN_ID,
+          "⚠️ <b>Автопост в 17:00 не отправлен:</b> новые товары для публикации"
+          " закончились. Добавь позиции в каталог.",
+          parse_mode="HTML",
+      )
+    except Exception as e:
+      print(f"Ошибка уведомления админа об окончании запаса: {e}")
+    return
+
+  batch, approx_days = choose_auto_batch(unposted)
+  text = build_auto_digest_text(batch)
+  photo = next((it.get("photo") for it in batch if it.get("photo")), None)
+
+  send_payload_to_channel({"text": text, "photo": photo})
+  mark_products_as_posted([it.get("id") for it in batch if it.get("id") is not None])
+
+  left_after = len(unposted) - len(batch)
+  names_str = ", ".join(escape_html(it.get("name", "Товар")) for it in batch)
+  try:
+    bot.send_message(
+        ADMIN_ID,
+        f"✅ <b>Автопост в 17:00 отправлен</b> ({len(batch)} шт.): {names_str}\n"
+        f"📦 Осталось свежих товаров: <b>{left_after}</b> "
+        f"(хватит примерно на <b>{approx_days}</b> постов/дн.).",
+        parse_mode="HTML",
+    )
+  except Exception as e:
+    print(f"Ошибка уведомления админа об автопосте: {e}")
+
+
+def autopost_scheduler_loop():
+  last_posted_date = None
+  while True:
+    try:
+      now_local = datetime.now(LOCAL_TZ)
+      today_key = now_local.strftime("%Y-%m-%d")
+      if now_local.hour == 17 and now_local.minute == 0 and last_posted_date != today_key:
+        run_daily_channel_autopost()
+        last_posted_date = today_key
+    except Exception as e:
+      print(f"Ошибка в цикле автопоста: {e}")
+    time.sleep(20)
 
 
 def send_payload_to_channel(draft):
@@ -1769,5 +1938,6 @@ def mark_order_ready(call):
 if __name__ == "__main__":
   bot.remove_webhook()
   reset_menu_button()
+  threading.Thread(target=autopost_scheduler_loop, daemon=True).start()
   print("Бот Храм Паука запущен в режиме polling...")
   bot.infinity_polling(skip_pending=True, timeout=20, long_polling_timeout=20)
