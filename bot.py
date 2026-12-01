@@ -2610,8 +2610,8 @@ def mark_order_ready(call):
     bot.send_message(
         int(client_id),
         (
-            f"🎉 Твой заказ №{order_id} готов! Мастер связался с тобой или ждет"
-            " для выдачи."
+            f"🎉 Заказ №{order_id} готов! Скоро свяжусь с тобой по деталям"
+            " получения."
         ),
     )
   except Exception as e:
