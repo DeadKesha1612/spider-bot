@@ -1035,6 +1035,18 @@ def _is_rune_set(item):
   return cat == "runes_set" or ("руны" in name and "набор" in name)
 
 
+def _collect_unique_photos(items):
+  photos = []
+  seen = set()
+  for it in items:
+    if isinstance(it, dict):
+      p = it.get("photo")
+      if p and p not in seen:
+        seen.add(p)
+        photos.append(p)
+  return photos
+
+
 def _build_item_hook(item):
   seed = f"{item.get('name')}|{item.get('meaning')}|{item.get('material')}"
   meaning = (item.get("meaning") or "").strip()
@@ -1320,9 +1332,9 @@ def run_daily_channel_autopost():
 
   batch, approx_days = choose_auto_batch(unposted)
   text = build_auto_digest_text(batch)
-  photo = next((it.get("photo") for it in batch if it.get("photo")), None)
+  photos = _collect_unique_photos(batch)
 
-  send_payload_to_channel({"text": text, "photo": photo})
+  send_payload_to_channel({"text": text, "photos": photos})
   mark_products_as_posted(
       [it.get("id") for it in batch if it.get("id") is not None]
   )
@@ -1369,8 +1381,39 @@ def send_payload_to_channel(draft):
         )
     )
   text = draft["text"]
-  photo = draft.get("photo")
-  if photo:
+  photos = draft.get("photos")
+  if photos is None and draft.get("photo"):
+    photos = [draft.get("photo")]
+  photos = photos or []
+
+  if len(photos) > 1:
+    media = []
+    caption_attached = False
+    for idx, p in enumerate(photos[:10]):
+      if idx == 0 and len(text) <= 1024:
+        media.append(
+            telebot.types.InputMediaPhoto(p, caption=text, parse_mode="HTML")
+        )
+        caption_attached = True
+      else:
+        media.append(telebot.types.InputMediaPhoto(p))
+
+    bot.send_media_group(CHANNEL_USERNAME, media)
+    if not caption_attached:
+      bot.send_message(
+          CHANNEL_USERNAME,
+          text,
+          parse_mode="HTML",
+          reply_markup=channel_markup if bot_username else None,
+      )
+    elif bot_username:
+      bot.send_message(
+          CHANNEL_USERNAME,
+          "👇 Выбрать и оформить заказ можно в каталоге бота:",
+          reply_markup=channel_markup,
+      )
+  elif len(photos) == 1:
+    photo = photos[0]
     if len(text) <= 1024:
       bot.send_photo(
           CHANNEL_USERNAME,
@@ -1523,7 +1566,7 @@ def on_chpub_pick_item(call):
 
   channel_publish_states[chat_id] = {
       "text": build_channel_post_text(item),
-      "photo": item.get("photo"),
+      "photos": _collect_unique_photos([item]),
   }
   markup = telebot.types.InlineKeyboardMarkup(row_width=2)
   markup.add(
@@ -1556,12 +1599,10 @@ def on_chpub_pick_cat(call):
     bot.send_message(chat_id, "В этой категории пока нет товаров.")
     return
 
-  first_photo = next(
-      (it.get("photo") for _, it in cat_items if it.get("photo")), None
-  )
+  cat_photos = _collect_unique_photos([it for _, it in cat_items])
   channel_publish_states[chat_id] = {
       "text": build_category_restock_text(cat_key, cat_items),
-      "photo": first_photo,
+      "photos": cat_photos,
   }
   markup = telebot.types.InlineKeyboardMarkup(row_width=2)
   markup.add(
