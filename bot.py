@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import threading
 import time
 from datetime import datetime
@@ -39,6 +40,10 @@ checkout_states = {}
 admin_states = {}
 channel_publish_states = {}
 custom_bracelet_states = {}
+schedule_states = {}
+_fallback_schedules = [
+    {"id": "default_1700", "time_str": "17:00", "enabled": True}
+]
 
 CATEGORIES = {
     "bracelets": "Браслеты",
@@ -56,6 +61,8 @@ EDITABLE_FIELD_LABELS = {
     "time": "Срок изготовления",
     "photo": "Фото",
 }
+
+QUICK_ALARM_TIMES = ["10:00", "13:00", "17:00", "20:00", "22:00"]
 
 PARACORD_THICKNESS_OPTIONS = [
     ("4 мм (плотный)", "4 мм"),
@@ -304,6 +311,113 @@ def update_order_status_in_db(order_id, new_status):
     print(f"Ошибка обновления статуса заказа в БД: {e}")
 
 
+# --- РАСПИСАНИЕ АВТОПОСТОВ ("БУДИЛЬНИКИ") ---
+def normalize_time_str(raw_text):
+  if not raw_text:
+    return None
+  cleaned = raw_text.strip().replace(".", ":").replace("-", ":")
+  m = re.match(r"^(\d{1,2}):(\d{2})$", cleaned)
+  if not m:
+    return None
+  hours = int(m.group(1))
+  minutes = int(m.group(2))
+  if not (0 <= hours <= 23 and 0 <= minutes <= 59):
+    return None
+  return f"{hours:02d}:{minutes:02d}"
+
+
+def load_autopost_schedules():
+  global _fallback_schedules
+  try:
+    url = f"{SUPABASE_URL}/rest/v1/autopost_schedules?select=*"
+    resp = requests.get(url, headers=HEADERS, timeout=10)
+    if resp.status_code == 200:
+      rows = resp.json()
+      normalized = []
+      for row in rows:
+        t_str = normalize_time_str(str(row.get("time_str") or ""))
+        if t_str:
+          normalized.append({
+              "id": str(row.get("id")),
+              "time_str": t_str,
+              "enabled": bool(row.get("enabled", True)),
+          })
+      normalized.sort(key=lambda r: r["time_str"])
+      _fallback_schedules = normalized
+      return normalized
+  except Exception as e:
+    print(f"Ошибка загрузки расписания автопостов: {e}")
+  return sorted(_fallback_schedules, key=lambda r: r["time_str"])
+
+
+def add_autopost_schedule(time_str):
+  norm = normalize_time_str(time_str)
+  if not norm:
+    return False, "Неверный формат времени. Используй ЧЧ:ММ, например 18:30."
+
+  existing = load_autopost_schedules()
+  for row in existing:
+    if row["time_str"] == norm:
+      if not row["enabled"]:
+        toggle_autopost_schedule(row["id"])
+        return True, f"Время {norm} уже было в списке — включил его."
+      return False, f"Будильник на {norm} уже добавлен."
+
+  new_id = f"sched_{uuid.uuid4().hex[:8]}"
+  payload = {"id": new_id, "time_str": norm, "enabled": True}
+  try:
+    url = f"{SUPABASE_URL}/rest/v1/autopost_schedules"
+    resp = requests.post(url, headers=HEADERS, json=payload, timeout=10)
+    if resp.status_code in [200, 201]:
+      return True, f"Добавил автопост на {norm}."
+  except Exception as e:
+    print(f"Ошибка добавления расписания в БД: {e}")
+
+  _fallback_schedules.append(payload)
+  return True, f"Добавил автопост на {norm}."
+
+
+def toggle_autopost_schedule(sched_id):
+  schedules = load_autopost_schedules()
+  target = next((s for s in schedules if s["id"] == sched_id), None)
+  if not target:
+    return False
+  new_state = not target["enabled"]
+  try:
+    url = f"{SUPABASE_URL}/rest/v1/autopost_schedules?id=eq.{sched_id}"
+    resp = requests.patch(
+        url, headers=HEADERS, json={"enabled": new_state}, timeout=10
+    )
+    if resp.status_code in [200, 204]:
+      return True
+  except Exception as e:
+    print(f"Ошибка переключения расписания: {e}")
+
+  for s in _fallback_schedules:
+    if s["id"] == sched_id:
+      s["enabled"] = new_state
+      return True
+  return False
+
+
+def delete_autopost_schedule(sched_id):
+  global _fallback_schedules
+  try:
+    url = f"{SUPABASE_URL}/rest/v1/autopost_schedules?id=eq.{sched_id}"
+    resp = requests.delete(url, headers=HEADERS, timeout=10)
+    if resp.status_code in [200, 204]:
+      _fallback_schedules = [
+          s for s in _fallback_schedules if s["id"] != sched_id
+      ]
+      return True
+  except Exception as e:
+    print(f"Ошибка удаления расписания: {e}")
+
+  before = len(_fallback_schedules)
+  _fallback_schedules = [s for s in _fallback_schedules if s["id"] != sched_id]
+  return len(_fallback_schedules) < before
+
+
 def clear_user_states(chat_id):
   if chat_id in checkout_states:
     del checkout_states[chat_id]
@@ -313,6 +427,8 @@ def clear_user_states(chat_id):
     del channel_publish_states[chat_id]
   if chat_id in custom_bracelet_states:
     del custom_bracelet_states[chat_id]
+  if chat_id in schedule_states:
+    del schedule_states[chat_id]
 
 
 def get_reply_markup(user_id):
@@ -323,6 +439,7 @@ def get_reply_markup(user_id):
   if user_id == ADMIN_ID:
     markup.add(telebot.types.KeyboardButton("➕ Добавить товар"))
     markup.add(telebot.types.KeyboardButton("📢 В канал"))
+    markup.add(telebot.types.KeyboardButton("⏰ Автопосты"))
     markup.add(telebot.types.KeyboardButton("👥 Пользователи"))
   return markup
 
@@ -1197,7 +1314,7 @@ def build_category_restock_text(cat_key, cat_items):
   return "\n".join(lines)
 
 
-# --- АВТОПОСТИНГ В 17:00 (UTC+5) БЕЗ ПОВТОРОВ (1-3 ТОВАРА) ---
+# --- АВТОПОСТИНГ ПО РАСПИСАНИЮ БЕЗ ПОВТОРОВ (1-3 ТОВАРА) ---
 def get_posted_product_ids():
   try:
     url = f"{SUPABASE_URL}/rest/v1/channel_posted_products?select=product_id"
@@ -1316,14 +1433,15 @@ def build_auto_digest_text(batch):
   return "\n".join(lines)
 
 
-def run_daily_channel_autopost():
+def run_daily_channel_autopost(slot_label=None):
+  label = slot_label or datetime.now(LOCAL_TZ).strftime("%H:%M")
   unposted = get_unposted_products_list()
   if not unposted:
     try:
       bot.send_message(
           ADMIN_ID,
-          "⚠️ <b>Автопост в 17:00 не отправлен:</b> новые товары для публикации"
-          " закончились. Добавь позиции в каталог.",
+          f"⚠️ <b>Автопост ({escape_html(label)}) не отправлен:</b> новые"
+          " товары для публикации закончились. Добавь позиции в каталог.",
           parse_mode="HTML",
       )
     except Exception as e:
@@ -1344,7 +1462,8 @@ def run_daily_channel_autopost():
   try:
     bot.send_message(
         ADMIN_ID,
-        f"✅ <b>Автопост в 17:00 отправлен</b> ({len(batch)} шт.): {names_str}\n"
+        f"✅ <b>Автопост ({escape_html(label)}) отправлен</b> ({len(batch)}"
+        f" шт.): {names_str}\n"
         f"📦 Осталось свежих товаров: <b>{left_after}</b> "
         f"(хватит примерно на <b>{approx_days}</b> постов/дн.).",
         parse_mode="HTML",
@@ -1354,21 +1473,214 @@ def run_daily_channel_autopost():
 
 
 def autopost_scheduler_loop():
-  last_posted_date = None
+  fired_keys = set()
   while True:
     try:
       now_local = datetime.now(LOCAL_TZ)
-      today_key = now_local.strftime("%Y-%m-%d")
-      if (
-          now_local.hour == 17
-          and now_local.minute == 0
-          and last_posted_date != today_key
-      ):
-        run_daily_channel_autopost()
-        last_posted_date = today_key
+      today_str = now_local.strftime("%Y-%m-%d")
+      hhmm_now = now_local.strftime("%H:%M")
+
+      fired_keys = {k for k in fired_keys if k.startswith(today_str)}
+
+      schedules = load_autopost_schedules()
+      for row in schedules:
+        if not row.get("enabled"):
+          continue
+        t_str = row.get("time_str")
+        run_key = f"{today_str}_{t_str}"
+        if t_str == hhmm_now and run_key not in fired_keys:
+          fired_keys.add(run_key)
+          run_daily_channel_autopost(slot_label=t_str)
     except Exception as e:
       print(f"Ошибка в цикле автопоста: {e}")
     time.sleep(20)
+
+
+# --- ИНТЕРФЕЙС НАСТРОЙКИ БУДИЛЬНИКОВ АВТОПОСТИНГА ---
+def build_schedules_menu(chat_id, notice=None):
+  schedules = load_autopost_schedules()
+  enabled_times = [s["time_str"] for s in schedules if s.get("enabled")]
+
+  lines = [
+      "⏰ <b>Будильники автопостинга</b> (<code>Asia/Yekaterinburg</code>)\n"
+  ]
+  if notice:
+    lines.append(f"<i>{escape_html(notice)}</i>\n")
+
+  if not schedules:
+    lines.append("Список расписаний пока пуст. Добавь время ниже.")
+  else:
+    for s in schedules:
+      icon = "✅" if s.get("enabled") else "⏸"
+      status_txt = "вкл" if s.get("enabled") else "выкл"
+      lines.append(f"{icon} <b>{s['time_str']}</b> — {status_txt}")
+
+  active_summary = ", ".join(enabled_times) if enabled_times else "нет активных"
+  lines.append(f"\nАктивные запуски: <b>{escape_html(active_summary)}</b>")
+
+  markup = telebot.types.InlineKeyboardMarkup(row_width=2)
+  for s in schedules:
+    icon = "✅" if s.get("enabled") else "⏸"
+    sched_id = s["id"]
+    markup.add(
+        telebot.types.InlineKeyboardButton(
+            f"{icon} {s['time_str']} (вкл/выкл)",
+            callback_data=f"sched_toggle_{sched_id}",
+        ),
+        telebot.types.InlineKeyboardButton(
+            f"🗑 {s['time_str']}", callback_data=f"sched_del_{sched_id}"
+        ),
+    )
+
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "➕ Ввести своё время (ЧЧ:ММ)", callback_data="sched_add_custom"
+      )
+  )
+
+  quick_btns = [
+      telebot.types.InlineKeyboardButton(
+          f"+ {qt}", callback_data=f"sched_quick_{qt}"
+      )
+      for qt in QUICK_ALARM_TIMES
+  ]
+  markup.row(*quick_btns[:3])
+  markup.row(*quick_btns[3:])
+
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "🚀 Запустить автопост сейчас", callback_data="sched_run_now"
+      )
+  )
+  return "\n".join(lines), markup
+
+
+@bot.message_handler(
+    func=lambda msg: msg.text == "⏰ Автопосты" and msg.from_user.id == ADMIN_ID
+)
+def handle_admin_schedules_menu(message):
+  chat_id = message.chat.id
+  clear_user_states(chat_id)
+  text, markup = build_schedules_menu(chat_id)
+  bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+
+
+@bot.callback_query_handler(
+    func=lambda call: call.data == "sched_add_custom"
+    and call.from_user.id == ADMIN_ID
+)
+def on_sched_add_custom(call):
+  bot.answer_callback_query(call.id)
+  chat_id = call.message.chat.id
+  schedule_states[chat_id] = {"step": "wait_time"}
+  markup = telebot.types.InlineKeyboardMarkup()
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "🔙 Назад к списку", callback_data="sched_back"
+      )
+  )
+  send_or_edit_admin_prompt(
+      chat_id,
+      call.message.message_id,
+      "✍️ Введи время автопоста в формате <code>ЧЧ:ММ</code> (например,"
+      " <code>18:30</code>):",
+      markup,
+  )
+
+
+@bot.callback_query_handler(
+    func=lambda call: call.data == "sched_back"
+    and call.from_user.id == ADMIN_ID
+)
+def on_sched_back(call):
+  bot.answer_callback_query(call.id)
+  chat_id = call.message.chat.id
+  schedule_states.pop(chat_id, None)
+  text, markup = build_schedules_menu(chat_id)
+  send_or_edit_admin_prompt(chat_id, call.message.message_id, text, markup)
+
+
+@bot.callback_query_handler(
+    func=lambda call: call.data.startswith("sched_quick_")
+    and call.from_user.id == ADMIN_ID
+)
+def on_sched_quick_add(call):
+  chat_id = call.message.chat.id
+  t_str = call.data.replace("sched_quick_", "", 1)
+  ok, msg_txt = add_autopost_schedule(t_str)
+  bot.answer_callback_query(call.id, msg_txt)
+  text, markup = build_schedules_menu(chat_id, notice=msg_txt)
+  send_or_edit_admin_prompt(chat_id, call.message.message_id, text, markup)
+
+
+@bot.callback_query_handler(
+    func=lambda call: call.data.startswith("sched_toggle_")
+    and call.from_user.id == ADMIN_ID
+)
+def on_sched_toggle(call):
+  chat_id = call.message.chat.id
+  sched_id = call.data.replace("sched_toggle_", "", 1)
+  ok = toggle_autopost_schedule(sched_id)
+  bot.answer_callback_query(
+      call.id, "Обновил состояние" if ok else "Не найдено"
+  )
+  text, markup = build_schedules_menu(chat_id)
+  send_or_edit_admin_prompt(chat_id, call.message.message_id, text, markup)
+
+
+@bot.callback_query_handler(
+    func=lambda call: call.data.startswith("sched_del_")
+    and call.from_user.id == ADMIN_ID
+)
+def on_sched_delete(call):
+  chat_id = call.message.chat.id
+  sched_id = call.data.replace("sched_del_", "", 1)
+  ok = delete_autopost_schedule(sched_id)
+  bot.answer_callback_query(call.id, "Удалено" if ok else "Не найдено")
+  text, markup = build_schedules_menu(
+      chat_id, notice="Слот удалён" if ok else None
+  )
+  send_or_edit_admin_prompt(chat_id, call.message.message_id, text, markup)
+
+
+@bot.callback_query_handler(
+    func=lambda call: call.data == "sched_run_now"
+    and call.from_user.id == ADMIN_ID
+)
+def on_sched_run_now(call):
+  bot.answer_callback_query(call.id, "Запускаю...")
+  chat_id = call.message.chat.id
+  run_daily_channel_autopost(slot_label="ручной запуск")
+  text, markup = build_schedules_menu(
+      chat_id, notice="Выполнен ручной запуск автопоста."
+  )
+  send_or_edit_admin_prompt(chat_id, call.message.message_id, text, markup)
+
+
+@bot.message_handler(
+    func=lambda msg: msg.chat.id in schedule_states
+    and msg.from_user.id == ADMIN_ID
+)
+def process_schedule_time_input(message):
+  chat_id = message.chat.id
+  raw = (message.text or "").strip()
+  if not raw:
+    return
+  if raw.startswith("/"):
+    schedule_states.pop(chat_id, None)
+    return
+
+  ok, msg_txt = add_autopost_schedule(raw)
+  if ok:
+    schedule_states.pop(chat_id, None)
+    text, markup = build_schedules_menu(chat_id, notice=msg_txt)
+    bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+  else:
+    bot.send_message(
+        chat_id,
+        f"❌ {escape_html(msg_txt)}\nВведи время в формате <code>ЧЧ:ММ</code>:",
+        parse_mode="HTML",
+    )
 
 
 def send_payload_to_channel(draft):
