@@ -18,6 +18,7 @@ bot = telebot.TeleBot(TOKEN)
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "5393257255"))
 CHANNEL_USERNAME = os.environ.get("CHANNEL_USERNAME", "@TheSpiderTemple")
 LOCAL_TZ = ZoneInfo(os.environ.get("BOT_TIMEZONE", "Asia/Yekaterinburg"))
+CUSTOM_BRACELET_PRICE = int(os.environ.get("CUSTOM_BRACELET_PRICE", "1200"))
 
 SUPABASE_URL = os.environ.get(
     "SUPABASE_URL", "https://cztrrtvajptalfjdfpmy.supabase.co"
@@ -37,6 +38,7 @@ user_carts = {}
 checkout_states = {}
 admin_states = {}
 channel_publish_states = {}
+custom_bracelet_states = {}
 
 CATEGORIES = {
     "bracelets": "Браслеты",
@@ -54,6 +56,60 @@ EDITABLE_FIELD_LABELS = {
     "time": "Срок изготовления",
     "photo": "Фото",
 }
+
+PARACORD_THICKNESS_OPTIONS = [
+    ("4 мм (плотный)", "4 мм"),
+    ("2 мм (тонкий)", "2 мм"),
+]
+
+PARACORD_COLOR_OPTIONS = [
+    ("Армейский зелёный", "Армейский зелёный"),
+    ("Чёрный", "Чёрный"),
+    ("Красный", "Красный"),
+    ("Серый", "Серый"),
+    ("Сиреневый меланж", "Сиреневый меланж"),
+    ("Бирюзовый", "Бирюзовый"),
+    ("Оранжевый", "Оранжевый"),
+    ("Жёлтый", "Жёлтый"),
+]
+
+PARACORD_WEAVE_OPTIONS = [
+    ("Кобра", "Кобра"),
+    ("Змеиный узел", "Змеиный узел"),
+    ("Бриллиантовый узел", "Бриллиантовый узел"),
+]
+
+BEAD_OPTIONS = [
+    ("Самурайский шлем", "Бусина: Самурайский шлем"),
+    ("Маска Они", "Бусина: Маска Они"),
+    ("Череп", "Бусина: Череп"),
+    ("Лев / Тигр", "Бусина: Лев / Тигр"),
+    ("Руна", "Бусина: Руна"),
+    ("Несколько бусин", "Несколько бусин"),
+    ("Без бусин", "Без бусин"),
+]
+
+CLASP_OPTIONS = [
+    ("Фастекс / пряжка", "Фастекс / пряжка"),
+    ("Петля и узел", "Петля и узел"),
+    ("Карабин / замок", "Карабин / замок"),
+    ("Без застёжки", "Без застёжки"),
+]
+
+ELASTIC_BEAD_COLORS = [
+    ("Чёрные бусы", "Чёрные бусы"),
+    ("Белые / молочные", "Белые / молочные"),
+    ("Цветной микс", "Цветной микс"),
+    ("Красные бусы", "Красные бусы"),
+    ("Синие / бирюзовые", "Синие / бирюзовые"),
+    ("Зелёные бусы", "Зелёные бусы"),
+]
+
+ELASTIC_PATTERN_OPTIONS = [
+    ("Ровный ряд", "Ровный ряд"),
+    ("Чередование цветов", "Чередование цветов"),
+    ("С акцентной бусиной", "С акцентной бусиной"),
+]
 
 
 def escape_html(text):
@@ -255,6 +311,8 @@ def clear_user_states(chat_id):
     del admin_states[chat_id]
   if chat_id in channel_publish_states:
     del channel_publish_states[chat_id]
+  if chat_id in custom_bracelet_states:
+    del custom_bracelet_states[chat_id]
 
 
 def get_reply_markup(user_id):
@@ -280,6 +338,9 @@ def send_order_to_admin(order_id, chat_id, user_info, cart, total):
     item_name = escape_html(item.get("name", "Товар"))
     item_price = escape_html(item.get("price", 0))
     admin_text += f"{idx + 1}. {item_name} — {item_price} ₽\n"
+    spec = item.get("custom_details")
+    if spec:
+      admin_text += f"   <i>{escape_html(spec)}</i>\n"
   admin_text += f"\n💰 <b>Итого:</b> {total} ₽"
 
   admin_markup = telebot.types.InlineKeyboardMarkup()
@@ -295,6 +356,607 @@ def send_order_to_admin(order_id, chat_id, user_info, cart, total):
     )
   except Exception as e:
     print(f"Ошибка отправки уведомления админу: {e}")
+
+
+# --- КАСТОМНЫЙ ЗАКАЗ БРАСЛЕТА (ПАРАКОРД ИЛИ ЭЛАСТИЧНАЯ РЕЗИНКА С БУСАМИ) ---
+def _send_or_edit_custom(chat_id, message_id, text, reply_markup=None):
+  try:
+    bot.edit_message_text(
+        text, chat_id, message_id, parse_mode="HTML", reply_markup=reply_markup
+    )
+  except Exception:
+    bot.send_message(
+        chat_id, text, parse_mode="HTML", reply_markup=reply_markup
+    )
+
+
+def _ask_paracord_thickness(chat_id, message_id=None):
+  custom_bracelet_states[chat_id] = {
+      "base": "paracord",
+      "step": "thickness",
+      "data": {},
+  }
+  markup = telebot.types.InlineKeyboardMarkup(row_width=2)
+  for label, val in PARACORD_THICKNESS_OPTIONS:
+    markup.add(
+        telebot.types.InlineKeyboardButton(
+            label, callback_data=f"cbr_thick_{val}"
+        )
+    )
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "✍️ Своя толщина", callback_data="cbr_custom_thickness"
+      )
+  )
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "🔙 Назад к выбору основы", callback_data="custom_bracelet"
+      )
+  )
+  _send_or_edit_custom(
+      chat_id,
+      message_id,
+      "🪢 <b>Кастомный браслет из паракорда</b>\n\n"
+      "Шаг 1/6: Выбери <b>толщину паракорда</b>:",
+      markup,
+  )
+
+
+def _ask_paracord_color(chat_id, message_id=None):
+  state = custom_bracelet_states.get(chat_id)
+  if not state:
+    return
+  state["step"] = "color"
+
+  markup = telebot.types.InlineKeyboardMarkup(row_width=2)
+  for label, val in PARACORD_COLOR_OPTIONS:
+    markup.add(
+        telebot.types.InlineKeyboardButton(
+            label, callback_data=f"cbr_color_{label}"
+        )
+    )
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "✍️ Свой цвет / сочетание", callback_data="cbr_custom_color"
+      )
+  )
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "❌ Отмена", callback_data="cbr_cancel"
+      )
+  )
+  _send_or_edit_custom(
+      chat_id,
+      message_id,
+      f"🪢 Толщина: <b>{escape_html(state['data'].get('thickness'))}</b>\n\n"
+      "Шаг 2/6: Выбери <b>цвет паракорда</b>:",
+      markup,
+  )
+
+
+def _ask_paracord_weave(chat_id, message_id=None):
+  state = custom_bracelet_states.get(chat_id)
+  if not state:
+    return
+  state["step"] = "weave"
+
+  markup = telebot.types.InlineKeyboardMarkup(row_width=1)
+  for label, val in PARACORD_WEAVE_OPTIONS:
+    markup.add(
+        telebot.types.InlineKeyboardButton(label, callback_data=f"cbr_weave_{val}")
+    )
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "✍️ Другое плетение", callback_data="cbr_custom_weave"
+      )
+  )
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "❌ Отмена", callback_data="cbr_cancel"
+      )
+  )
+  _send_or_edit_custom(
+      chat_id,
+      message_id,
+      f"🎨 Цвет: <b>{escape_html(state['data'].get('color'))}</b>\n\n"
+      "Шаг 3/6: Выбери <b>плетение</b>:",
+      markup,
+  )
+
+
+def _ask_paracord_bead(chat_id, message_id=None):
+  state = custom_bracelet_states.get(chat_id)
+  if not state:
+    return
+  state["step"] = "bead"
+
+  markup = telebot.types.InlineKeyboardMarkup(row_width=2)
+  for idx, (label, _) in enumerate(BEAD_OPTIONS):
+    markup.add(
+        telebot.types.InlineKeyboardButton(label, callback_data=f"cbr_bead_{idx}")
+    )
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "✍️ Своя бусина / набор бусин", callback_data="cbr_custom_bead"
+      )
+  )
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "❌ Отмена", callback_data="cbr_cancel"
+      )
+  )
+  _send_or_edit_custom(
+      chat_id,
+      message_id,
+      f"🕸 Плетение: <b>{escape_html(state['data'].get('weave'))}</b>\n\n"
+      "Шаг 4/6: Выбери <b>бусину или бусины</b>:",
+      markup,
+  )
+
+
+def _ask_paracord_clasp(chat_id, message_id=None):
+  state = custom_bracelet_states.get(chat_id)
+  if not state:
+    return
+  state["step"] = "clasp"
+
+  markup = telebot.types.InlineKeyboardMarkup(row_width=2)
+  for idx, (label, _) in enumerate(CLASP_OPTIONS):
+    markup.add(
+        telebot.types.InlineKeyboardButton(
+            label, callback_data=f"cbr_clasp_{idx}"
+        )
+    )
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "✍️ Своя застёжка", callback_data="cbr_custom_clasp"
+      )
+  )
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "❌ Отмена", callback_data="cbr_cancel"
+      )
+  )
+  _send_or_edit_custom(
+      chat_id,
+      message_id,
+      f"🔮 Бусина: <b>{escape_html(state['data'].get('bead'))}</b>\n\n"
+      "Шаг 5/6: Выбери <b>застёжку</b>:",
+      markup,
+  )
+
+
+def _ask_wrist_size_step(chat_id, message_id=None):
+  state = custom_bracelet_states.get(chat_id)
+  if not state:
+    return
+  state["step"] = "wrist"
+
+  markup = telebot.types.InlineKeyboardMarkup()
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "❌ Отмена", callback_data="cbr_cancel"
+      )
+  )
+  _send_or_edit_custom(
+      chat_id,
+      message_id,
+      "📏 Введи <b>размер запястья</b> (например: <code>18 см</code>):",
+      markup,
+  )
+
+
+def _ask_elastic_colors(chat_id, message_id=None):
+  custom_bracelet_states[chat_id] = {
+      "base": "elastic",
+      "step": "elastic_colors",
+      "data": {},
+  }
+  markup = telebot.types.InlineKeyboardMarkup(row_width=2)
+  for idx, (label, _) in enumerate(ELASTIC_BEAD_COLORS):
+    markup.add(
+        telebot.types.InlineKeyboardButton(
+            label, callback_data=f"cbr_elcol_{idx}"
+        )
+    )
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "✍️ Свои цвета бус", callback_data="cbr_custom_elcol"
+      )
+  )
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "🔙 Назад к выбору основы", callback_data="custom_bracelet"
+      )
+  )
+  _send_or_edit_custom(
+      chat_id,
+      message_id,
+      "📿 <b>Кастомный браслет на эластичной резинке</b>\n\n"
+      "Шаг 1/3: Выбери <b>цвет бус</b> (можно выбрать вариант или написать свои"
+      " цвета):",
+      markup,
+  )
+
+
+def _ask_elastic_pattern(chat_id, message_id=None):
+  state = custom_bracelet_states.get(chat_id)
+  if not state:
+    return
+  state["step"] = "elastic_pattern"
+
+  markup = telebot.types.InlineKeyboardMarkup(row_width=1)
+  for idx, (label, _) in enumerate(ELASTIC_PATTERN_OPTIONS):
+    markup.add(
+        telebot.types.InlineKeyboardButton(
+            label, callback_data=f"cbr_elpat_{idx}"
+        )
+    )
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "✍️ Своя раскладка / детали", callback_data="cbr_custom_elpat"
+      )
+  )
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "❌ Отмена", callback_data="cbr_cancel"
+      )
+  )
+  _send_or_edit_custom(
+      chat_id,
+      message_id,
+      f"📿 Бусы: <b>{escape_html(state['data'].get('elastic_colors'))}</b>\n\n"
+      "Шаг 2/3: Как расположить бусы?",
+      markup,
+  )
+
+
+def _save_custom_bracelet_to_cart(chat_id, wrist_size):
+  state = custom_bracelet_states.pop(chat_id, None)
+  if not state:
+    return
+  d = state.get("data") or {}
+  base = state.get("base")
+
+  if base == "elastic":
+    el_colors = d.get("elastic_colors", "Бусы")
+    el_pattern = d.get("elastic_pattern", "Стандарт")
+    item_name = (
+        f"Кастомный браслет на резинке ({el_colors}, {el_pattern}, запястье:"
+        f" {wrist_size})"
+    )
+    details = (
+        f"Основа: эластичная резинка | Бусы: {el_colors} | Раскладка:"
+        f" {el_pattern} | Запястье: {wrist_size}"
+    )
+  else:
+    thick = d.get("thickness", "4 мм")
+    color = d.get("color", "По выбору")
+    weave = d.get("weave", "Кобра")
+    bead = d.get("bead", "Без бусин")
+    clasp = d.get("clasp", "Фастекс / пряжка")
+    item_name = (
+        f"Кастомный браслет ({thick}, {color}, {weave}, {bead}, {clasp},"
+        f" запястье: {wrist_size})"
+    )
+    details = (
+        f"Паракорд: {thick} | Цвет: {color} | Плетение: {weave} | Бусины:"
+        f" {bead} | Застёжка: {clasp} | Запястье: {wrist_size}"
+    )
+
+  cart_item = {
+      "id": f"custom_{uuid.uuid4()}",
+      "category": "bracelets_custom",
+      "name": item_name,
+      "price": CUSTOM_BRACELET_PRICE,
+      "material": details,
+      "time": "2-4 дня",
+      "custom_details": details,
+  }
+  user_carts.setdefault(chat_id, []).append(cart_item)
+
+  markup = telebot.types.InlineKeyboardMarkup(row_width=1)
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "🛒 Перейти в корзину", callback_data="view_cart"
+      ),
+      telebot.types.InlineKeyboardButton(
+          "🪡 Собрать ещё один кастом", callback_data="custom_bracelet"
+      ),
+      telebot.types.InlineKeyboardButton(
+          "🛍 В каталог", callback_data="catalog"
+      ),
+  )
+  bot.send_message(
+      chat_id,
+      f"✅ <b>Кастомный браслет добавлен в корзину!</b>\n"
+      f"<code>{escape_html(details)}</code>\n"
+      f"💵 Цена: <b>{CUSTOM_BRACELET_PRICE} ₽</b>",
+      parse_mode="HTML",
+      reply_markup=markup,
+  )
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "custom_bracelet")
+def open_custom_bracelet_menu(call):
+  bot.answer_callback_query(call.id)
+  chat_id = call.message.chat.id
+  clear_user_states(chat_id)
+  custom_bracelet_states[chat_id] = {"step": "choose_base", "data": {}}
+
+  markup = telebot.types.InlineKeyboardMarkup(row_width=1)
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "🪢 Браслет из паракорда", callback_data="cbr_base_paracord"
+      ),
+      telebot.types.InlineKeyboardButton(
+          "📿 Браслет на эластичной резинке (бусы)",
+          callback_data="cbr_base_elastic",
+      ),
+      telebot.types.InlineKeyboardButton(
+          "🔙 Назад к браслетам", callback_data="cat_bracelets_0"
+      ),
+  )
+  _send_or_edit_custom(
+      chat_id,
+      call.message.message_id,
+      "🪡 <b>Конструктор кастомного браслета</b>\n\n"
+      "Выбери основу будущего браслета:",
+      markup,
+  )
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "cbr_cancel")
+def on_cbr_cancel(call):
+  bot.answer_callback_query(call.id, "Отменено")
+  chat_id = call.message.chat.id
+  clear_user_states(chat_id)
+  show_main_menu(chat_id, call.message.message_id, user_id=call.from_user.id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "cbr_base_paracord")
+def on_cbr_base_paracord(call):
+  bot.answer_callback_query(call.id)
+  _ask_paracord_thickness(call.message.chat.id, call.message.message_id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "cbr_base_elastic")
+def on_cbr_base_elastic(call):
+  bot.answer_callback_query(call.id)
+  _ask_elastic_colors(call.message.chat.id, call.message.message_id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("cbr_thick_"))
+def on_cbr_thick(call):
+  bot.answer_callback_query(call.id)
+  chat_id = call.message.chat.id
+  state = custom_bracelet_states.get(chat_id)
+  if not state:
+    return
+  state["data"]["thickness"] = call.data.replace("cbr_thick_", "", 1)
+  _ask_paracord_color(chat_id, call.message.message_id)
+
+
+@bot.callback_query_handler(
+    func=lambda call: call.data == "cbr_custom_thickness"
+)
+def on_cbr_custom_thickness(call):
+  bot.answer_callback_query(call.id)
+  chat_id = call.message.chat.id
+  state = custom_bracelet_states.get(chat_id)
+  if not state:
+    return
+  state["step"] = "input_thickness"
+  _send_or_edit_custom(
+      chat_id,
+      call.message.message_id,
+      "✍️ Напиши <b>толщину паракорда</b> текстом (например: <code>4 мм</code>"
+      " или <code>2 мм</code>):",
+  )
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("cbr_color_"))
+def on_cbr_color(call):
+  bot.answer_callback_query(call.id)
+  chat_id = call.message.chat.id
+  state = custom_bracelet_states.get(chat_id)
+  if not state:
+    return
+  state["data"]["color"] = call.data.replace("cbr_color_", "", 1)
+  _ask_paracord_weave(chat_id, call.message.message_id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "cbr_custom_color")
+def on_cbr_custom_color(call):
+  bot.answer_callback_query(call.id)
+  chat_id = call.message.chat.id
+  state = custom_bracelet_states.get(chat_id)
+  if not state:
+    return
+  state["step"] = "input_color"
+  _send_or_edit_custom(
+      chat_id,
+      call.message.message_id,
+      "✍️ Напиши <b>цвет паракорда</b> или комбинацию цветов текстом:",
+  )
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("cbr_weave_"))
+def on_cbr_weave(call):
+  bot.answer_callback_query(call.id)
+  chat_id = call.message.chat.id
+  state = custom_bracelet_states.get(chat_id)
+  if not state:
+    return
+  state["data"]["weave"] = call.data.replace("cbr_weave_", "", 1)
+  _ask_paracord_bead(chat_id, call.message.message_id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "cbr_custom_weave")
+def on_cbr_custom_weave(call):
+  bot.answer_callback_query(call.id)
+  chat_id = call.message.chat.id
+  state = custom_bracelet_states.get(chat_id)
+  if not state:
+    return
+  state["step"] = "input_weave"
+  _send_or_edit_custom(
+      chat_id,
+      call.message.message_id,
+      "✍️ Напиши <b>название плетения</b> текстом:",
+  )
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("cbr_bead_"))
+def on_cbr_bead(call):
+  bot.answer_callback_query(call.id)
+  chat_id = call.message.chat.id
+  state = custom_bracelet_states.get(chat_id)
+  if not state:
+    return
+  idx_str = call.data.replace("cbr_bead_", "", 1)
+  if idx_str.isdigit() and int(idx_str) < len(BEAD_OPTIONS):
+    state["data"]["bead"] = BEAD_OPTIONS[int(idx_str)][1]
+    _ask_paracord_clasp(chat_id, call.message.message_id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "cbr_custom_bead")
+def on_cbr_custom_bead(call):
+  bot.answer_callback_query(call.id)
+  chat_id = call.message.chat.id
+  state = custom_bracelet_states.get(chat_id)
+  if not state:
+    return
+  state["step"] = "input_bead"
+  _send_or_edit_custom(
+      chat_id,
+      call.message.message_id,
+      "✍️ Напиши <b>какую бусину или бусины</b> поставить (или «без бусин»):",
+  )
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("cbr_clasp_"))
+def on_cbr_clasp(call):
+  bot.answer_callback_query(call.id)
+  chat_id = call.message.chat.id
+  state = custom_bracelet_states.get(chat_id)
+  if not state:
+    return
+  idx_str = call.data.replace("cbr_clasp_", "", 1)
+  if idx_str.isdigit() and int(idx_str) < len(CLASP_OPTIONS):
+    state["data"]["clasp"] = CLASP_OPTIONS[int(idx_str)][1]
+    _ask_wrist_size_step(chat_id, call.message.message_id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "cbr_custom_clasp")
+def on_cbr_custom_clasp(call):
+  bot.answer_callback_query(call.id)
+  chat_id = call.message.chat.id
+  state = custom_bracelet_states.get(chat_id)
+  if not state:
+    return
+  state["step"] = "input_clasp"
+  _send_or_edit_custom(
+      chat_id,
+      call.message.message_id,
+      "✍️ Напиши <b>вид застёжки</b> текстом:",
+  )
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("cbr_elcol_"))
+def on_cbr_elcol(call):
+  bot.answer_callback_query(call.id)
+  chat_id = call.message.chat.id
+  state = custom_bracelet_states.get(chat_id)
+  if not state:
+    return
+  idx_str = call.data.replace("cbr_elcol_", "", 1)
+  if idx_str.isdigit() and int(idx_str) < len(ELASTIC_BEAD_COLORS):
+    state["data"]["elastic_colors"] = ELASTIC_BEAD_COLORS[int(idx_str)][1]
+    _ask_elastic_pattern(chat_id, call.message.message_id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "cbr_custom_elcol")
+def on_cbr_custom_elcol(call):
+  bot.answer_callback_query(call.id)
+  chat_id = call.message.chat.id
+  state = custom_bracelet_states.get(chat_id)
+  if not state:
+    return
+  state["step"] = "input_elcol"
+  _send_or_edit_custom(
+      chat_id,
+      call.message.message_id,
+      "✍️ Напиши <b>цвета бус</b> для браслета на резинке текстом:",
+  )
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("cbr_elpat_"))
+def on_cbr_elpat(call):
+  bot.answer_callback_query(call.id)
+  chat_id = call.message.chat.id
+  state = custom_bracelet_states.get(chat_id)
+  if not state:
+    return
+  idx_str = call.data.replace("cbr_elpat_", "", 1)
+  if idx_str.isdigit() and int(idx_str) < len(ELASTIC_PATTERN_OPTIONS):
+    state["data"]["elastic_pattern"] = ELASTIC_PATTERN_OPTIONS[int(idx_str)][1]
+    _ask_wrist_size_step(chat_id, call.message.message_id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == "cbr_custom_elpat")
+def on_cbr_custom_elpat(call):
+  bot.answer_callback_query(call.id)
+  chat_id = call.message.chat.id
+  state = custom_bracelet_states.get(chat_id)
+  if not state:
+    return
+  state["step"] = "input_elpat"
+  _send_or_edit_custom(
+      chat_id,
+      call.message.message_id,
+      "✍️ Напиши <b>пожелания по раскладке бус</b> текстом:",
+  )
+
+
+@bot.message_handler(func=lambda msg: msg.chat.id in custom_bracelet_states)
+def process_custom_bracelet_text(message):
+  chat_id = message.chat.id
+  text = (message.text or "").strip()
+  if not text:
+    return
+  if text == "🕷 Запустить Храм Паука" or text.startswith("/"):
+    clear_user_states(chat_id)
+    return
+
+  state = custom_bracelet_states.get(chat_id)
+  if not state:
+    return
+  step = state.get("step")
+
+  if step == "input_thickness":
+    state["data"]["thickness"] = text
+    _ask_paracord_color(chat_id)
+  elif step == "input_color":
+    state["data"]["color"] = text
+    _ask_paracord_weave(chat_id)
+  elif step == "input_weave":
+    state["data"]["weave"] = text
+    _ask_paracord_bead(chat_id)
+  elif step == "input_bead":
+    state["data"]["bead"] = text
+    _ask_paracord_clasp(chat_id)
+  elif step == "input_clasp":
+    state["data"]["clasp"] = text
+    _ask_wrist_size_step(chat_id)
+  elif step == "input_elcol":
+    state["data"]["elastic_colors"] = text
+    _ask_elastic_pattern(chat_id)
+  elif step == "input_elpat":
+    state["data"]["elastic_pattern"] = text
+    _ask_wrist_size_step(chat_id)
+  elif step == "wrist":
+    _save_custom_bracelet_to_cart(chat_id, text)
 
 
 @bot.callback_query_handler(func=lambda call: call.data == "noop")
@@ -529,7 +1191,11 @@ def get_posted_product_ids():
     url = f"{SUPABASE_URL}/rest/v1/channel_posted_products?select=product_id"
     resp = requests.get(url, headers=HEADERS, timeout=10)
     if resp.status_code == 200:
-      return {str(row.get("product_id")) for row in resp.json() if row.get("product_id")}
+      return {
+          str(row.get("product_id"))
+          for row in resp.json()
+          if row.get("product_id")
+      }
   except Exception as e:
     print(f"Ошибка загрузки истории постов канала: {e}")
   return set()
@@ -563,7 +1229,6 @@ def choose_auto_batch(unposted):
   if total_left <= 0:
     return [], 0
 
-  # Растягиваем запас: чем меньше осталось, тем чаще берём по 1-2 позиции
   if total_left >= 10:
     batch_size = random.choice([2, 3])
   elif total_left >= 4:
@@ -575,7 +1240,6 @@ def choose_auto_batch(unposted):
   batch = random.sample(unposted, k=batch_size)
   remaining_after = total_left - len(batch)
 
-  # Примерный запас постов/дней с учётом плавающего размера (1-3 шт., в среднем ~2)
   if remaining_after <= 0:
     approx_days = 0
   elif remaining_after >= 10:
@@ -597,7 +1261,10 @@ def build_auto_digest_text(batch):
       "Живая подборка из мастерской — смотри, что ближе под задачу:",
   ]
   outros = [
-      "Каждая позиция есть в каталоге бота — заглядывай, смотри детали и оформляй заказ.",
+      (
+          "Каждая позиция есть в каталоге бота — заглядывай, смотри детали и"
+          " оформляй заказ."
+      ),
       "Выбрать и забрать можно через каталог бота — без лишней суеты.",
       "Смотри подробности и оформляй заказ в каталоге бота.",
   ]
@@ -656,7 +1323,9 @@ def run_daily_channel_autopost():
   photo = next((it.get("photo") for it in batch if it.get("photo")), None)
 
   send_payload_to_channel({"text": text, "photo": photo})
-  mark_products_as_posted([it.get("id") for it in batch if it.get("id") is not None])
+  mark_products_as_posted(
+      [it.get("id") for it in batch if it.get("id") is not None]
+  )
 
   left_after = len(unposted) - len(batch)
   names_str = ", ".join(escape_html(it.get("name", "Товар")) for it in batch)
@@ -678,7 +1347,11 @@ def autopost_scheduler_loop():
     try:
       now_local = datetime.now(LOCAL_TZ)
       today_key = now_local.strftime("%Y-%m-%d")
-      if now_local.hour == 17 and now_local.minute == 0 and last_posted_date != today_key:
+      if (
+          now_local.hour == 17
+          and now_local.minute == 0
+          and last_posted_date != today_key
+      ):
         run_daily_channel_autopost()
         last_posted_date = today_key
     except Exception as e:
@@ -942,11 +1615,18 @@ def show_main_menu(chat_id, message_id=None, user_id=None):
   )
   markup.add(
       telebot.types.InlineKeyboardButton(
+          "🪡 Кастомный браслет", callback_data="custom_bracelet"
+      )
+  )
+  markup.add(
+      telebot.types.InlineKeyboardButton(
           "🛒 Корзина", callback_data="view_cart"
       )
   )
 
-  text = "Приветствую! Добро пожаловать в мастерскую Храм Паука.\n\nГлавное меню:"
+  text = (
+      "Приветствую! Добро пожаловать в мастерскую Храм Паука.\n\nГлавное меню:"
+  )
   reply_kb = get_reply_markup(effective_user_id)
   if message_id:
     try:
@@ -1595,6 +2275,12 @@ def view_category_item(call):
         f"📁 Категория: {CATEGORIES.get(cat_key, 'Товары')}\n\nВ этой"
         " категории пока нет товаров."
     )
+    if cat_key == "bracelets":
+      markup.add(
+          telebot.types.InlineKeyboardButton(
+              "🪡 Собрать кастомный браслет", callback_data="custom_bracelet"
+          )
+      )
     markup.add(
         telebot.types.InlineKeyboardButton(
             "🛒 Корзина", callback_data="view_cart"
@@ -1649,6 +2335,12 @@ def view_category_item(call):
           "🛒 Добавить в корзину", callback_data=f"cart_add_{item_id}"
       )
   )
+  if cat_key == "bracelets":
+    markup.add(
+        telebot.types.InlineKeyboardButton(
+            "🪡 Собрать кастомный браслет", callback_data="custom_bracelet"
+        )
+    )
 
   if call.from_user.id == ADMIN_ID:
     markup.add(
@@ -1797,7 +2489,10 @@ def checkout_order(call):
   for idx, item in enumerate(cart):
     cat = str(item.get("category", "")).lower()
     name = str(item.get("name", "")).lower()
-    if "браслет" in cat or "bracelet" in cat or "браслет" in name:
+    if cat == "bracelets_custom" or (
+        "запястье:" not in name
+        and ("браслет" in cat or "bracelet" in cat or "браслет" in name)
+    ):
       bracelet_indices.append(idx)
 
   if bracelet_indices:
