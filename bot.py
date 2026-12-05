@@ -342,7 +342,11 @@ def _normalize_cm_entry(kind, entry):
   )
   variants = _parse_variants_raw(entry.get("color_variants"))
   raw_shop_price = entry.get("shop_price")
-  shop_price = int(raw_shop_price) if raw_shop_price is not None and str(raw_shop_price).strip() != "" else None
+  shop_price = (
+      int(raw_shop_price)
+      if raw_shop_price is not None and str(raw_shop_price).strip() != ""
+      else None
+  )
   return {
       "id": entry.get("id") or f"{kind}_{uuid.uuid4().hex[:8]}",
       "name": entry.get("name"),
@@ -866,19 +870,16 @@ def get_reply_markup(user_id):
   return markup
 
 
-@bot.message_handler(
-    func=lambda msg: msg.text == "✏️ Редактировать товар"
-    and msg.from_user.id == ADMIN_ID
-)
-def handle_admin_edit_picker(message):
-  chat_id = message.chat.id
-  clear_user_states(chat_id)
+def _build_edit_picker_ui(notice=None):
   products = load_products()
   if not products:
-    bot.send_message(chat_id, "В каталоге пока нет товаров.")
-    return
+    return "В каталоге пока нет товаров.", None
 
   ordered_ids = list(products.keys())[:30]
+  lines = ["✏️ <b>Выбери товар или бусину для редактирования:</b>"]
+  if notice:
+    lines.append(f"\n<i>{escape_html(notice)}</i>")
+
   markup = telebot.types.InlineKeyboardMarkup(row_width=1)
   for p_id in ordered_ids:
     item = products[p_id]
@@ -894,14 +895,20 @@ def handle_admin_edit_picker(message):
         )
     )
   markup.add(
-      telebot.types.InlineKeyboardButton("❌ Отмена", callback_data="main_menu")
+      telebot.types.InlineKeyboardButton("❌ Закрыть", callback_data="cm_close")
   )
-  bot.send_message(
-      chat_id,
-      "✏️ <b>Выбери товар или бусину для редактирования:</b>",
-      parse_mode="HTML",
-      reply_markup=markup,
-  )
+  return "\n".join(lines), markup
+
+
+@bot.message_handler(
+    func=lambda msg: msg.text == "✏️ Редактировать товар"
+    and msg.from_user.id == ADMIN_ID
+)
+def handle_admin_edit_picker(message):
+  chat_id = message.chat.id
+  clear_user_states(chat_id)
+  text, markup = _build_edit_picker_ui()
+  bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
 
 
 def send_order_to_admin(order_id, chat_id, user_info, cart, total):
@@ -983,7 +990,7 @@ def on_cm_close(call):
   bot.answer_callback_query(call.id, "Закрыто")
   clear_user_states(call.message.chat.id)
   send_or_edit_admin_prompt(
-      call.message.chat.id, call.message.message_id, "Меню материалов закрыто."
+      call.message.chat.id, call.message.message_id, "Окно закрыто."
   )
 
 
@@ -1050,7 +1057,7 @@ def _render_cm_kind_list(chat_id, message_id, kind, notice=None):
       telebot.types.InlineKeyboardButton("🔙 Назад", callback_data="cm_back"),
   )
   for idx, it in enumerate(items):
-    label = str(it.get("name") or f"#{idx + 1}")[:18]
+    label = str(it.get("name") or f"#{idx + 1}")[:15]
     markup.add(
         telebot.types.InlineKeyboardButton(
             f"✏️ {label}", callback_data=f"cm_edit_{kind}_{idx}"
@@ -1120,7 +1127,9 @@ def _render_cm_edit_menu(chat_id, message_id, kind, idx, notice=None):
   )
   extra_val = int(it.get("extra_price") or 0)
   shop_val = it.get("shop_price")
-  shop_txt = f"<b>{shop_val} ₽</b>" if shop_val is not None else "<i>не задана</i>"
+  shop_txt = (
+      f"<b>{shop_val} ₽</b>" if shop_val is not None else "<i>не задана</i>"
+  )
 
   lines = [f"✏️ <b>Редактирование:</b> {escape_html(it.get('name'))}\n"]
   if notice:
@@ -1294,6 +1303,7 @@ def on_cm_add(call):
   admin_states[chat_id] = {
       "step": "cm_name",
       "cm_kind": kind,
+      "msg_id": call.message.message_id,
       "data": {
           "material": None,
           "color": None,
@@ -1542,8 +1552,9 @@ def _finalize_cm_entry(chat_id, add_to_shop=False, shop_price=0, message_id=None
   text, markup = build_catalog_manager_menu(
       notice=f"Сохранено: {d['name']}{extra_msg}"
   )
-  if message_id:
-    send_or_edit_admin_prompt(chat_id, message_id, text, markup)
+  target_mid = message_id or st.get("msg_id")
+  if target_mid:
+    send_or_edit_admin_prompt(chat_id, target_mid, text, markup)
   else:
     bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
 
@@ -3610,31 +3621,33 @@ def _finalize_new_product(chat_id):
         )
         _save_local_custom_catalog(cat_data)
 
-      markup = telebot.types.InlineKeyboardMarkup()
+      markup = telebot.types.InlineKeyboardMarkup(row_width=1)
       markup.add(
           telebot.types.InlineKeyboardButton(
               "🚀 Да, запустить дроп",
               callback_data=f"broadcast_yes_{generated_id}",
           ),
           telebot.types.InlineKeyboardButton(
-              "🙅‍♂️ Нет", callback_data="broadcast_no"
+              "✏️ Редактировать этот товар",
+              callback_data=f"edit_item_{generated_id}",
+          ),
+          telebot.types.InlineKeyboardButton(
+              "🙅‍♂️ Остаться тут", callback_data="broadcast_no"
           ),
       )
       bot.send_message(
           chat_id,
           (
-              "✅ Товар успешно добавлен в базу!\n\n**Опубликовать новинку в"
-              " канал и разослать клиентам?**"
+              "✅ Товар успешно добавлен в базу!\n\n<b>Опубликовать новинку"
+              " в канал и разослать клиентам?</b>"
           ),
-          parse_mode="Markdown",
+          parse_mode="HTML",
           reply_markup=markup,
       )
     else:
       bot.send_message(chat_id, f"❌ Ошибка сохранения в БД: {res.text}")
-      show_main_menu(chat_id, user_id=ADMIN_ID)
   except Exception as e:
     bot.send_message(chat_id, f"❌ Ошибка: {e}")
-    show_main_menu(chat_id, user_id=ADMIN_ID)
 
   clear_user_states(chat_id)
 
@@ -3868,9 +3881,8 @@ def handle_broadcast_decision(call):
 
   if call.data == "broadcast_no":
     bot.edit_message_text(
-        "👍 Товар добавлен только в каталог.", chat_id, call.message.message_id
+        "👍 Товар добавлен в каталог.", chat_id, call.message.message_id
     )
-    show_main_menu(chat_id, user_id=ADMIN_ID)
     return
 
   item_id = call.data.replace("broadcast_yes_", "")
@@ -3881,7 +3893,6 @@ def handle_broadcast_decision(call):
     bot.edit_message_text(
         "❌ Товар не найден для рассылки.", chat_id, call.message.message_id
     )
-    show_main_menu(chat_id, user_id=ADMIN_ID)
     return
 
   post_text = build_channel_post_text(item)
@@ -3940,7 +3951,6 @@ def handle_broadcast_decision(call):
       chat_id,
       call.message.message_id,
   )
-  show_main_menu(chat_id, user_id=ADMIN_ID)
 
 
 def send_or_edit_admin_prompt(chat_id, message_id, text, reply_markup=None):
@@ -4046,7 +4056,11 @@ def admin_variants_add_prompt(call):
   item_id = call.data.replace("var_add_", "", 1)
   bot.answer_callback_query(call.id)
   chat_id = call.message.chat.id
-  admin_states[chat_id] = {"step": "add_color_variant", "item_id": item_id}
+  admin_states[chat_id] = {
+      "step": "add_color_variant",
+      "item_id": item_id,
+      "msg_id": call.message.message_id,
+  }
   send_or_edit_admin_prompt(
       chat_id,
       call.message.message_id,
@@ -4101,6 +4115,8 @@ def admin_variants_save_new(message):
 )
 def admin_delete_item(call):
   item_id = call.data.replace("del_item_", "")
+  products_before = load_products()
+  deleted_cat = (products_before.get(item_id) or {}).get("category")
   try:
     url = f"{SUPABASE_URL}/rest/v1/products?id=eq.{item_id}"
     res = requests.delete(url, headers=HEADERS, timeout=10)
@@ -4110,34 +4126,36 @@ def admin_delete_item(call):
         del local_map[item_id]
         _save_local_variants(local_map)
       bot.answer_callback_query(call.id, "🗑 Товар удален!")
-      send_or_edit_admin_prompt(
-          call.message.chat.id,
-          call.message.message_id,
-          "✅ Товар успешно удален из каталога.",
-      )
-      show_main_menu(call.message.chat.id, user_id=ADMIN_ID)
+      if deleted_cat and deleted_cat in CATEGORIES:
+        _render_catalog_card(
+            call.message.chat.id,
+            call.message.message_id,
+            call.from_user.id,
+            deleted_cat,
+            0,
+        )
+      else:
+        picker_txt, picker_kb = _build_edit_picker_ui(
+            notice="Товар удалён."
+        )
+        send_or_edit_admin_prompt(
+            call.message.chat.id, call.message.message_id, picker_txt, picker_kb
+        )
     else:
       bot.answer_callback_query(call.id, "❌ Не удалось удалить товар.")
   except Exception as e:
     bot.answer_callback_query(call.id, f"❌ Ошибка: {e}")
 
 
-@bot.callback_query_handler(
-    func=lambda call: call.data.startswith("edit_item_")
-    and call.from_user.id == ADMIN_ID
-)
-def admin_edit_item_start(call):
-  item_id = call.data.replace("edit_item_", "", 1)
-  bot.answer_callback_query(call.id)
-  chat_id = call.message.chat.id
-
-  products = load_products()
+def _render_product_edit_menu(
+    chat_id, message_id, item_id, products_dict=None, notice=None
+):
+  products = products_dict if products_dict is not None else load_products()
   item = products.get(item_id)
   if not item:
-    bot.send_message(chat_id, "❌ Товар не найден в базе.")
+    send_or_edit_admin_prompt(chat_id, message_id, "❌ Товар не найден в базе.")
     return
 
-  admin_states[chat_id] = {"step": "edit_field", "item_id": item_id}
   variants = get_item_color_variants(item_id, item)
   vars_str = ", ".join(variants) if variants else "нет"
   price_txt = (
@@ -4160,6 +4178,7 @@ def admin_edit_item_start(call):
       if not is_empty_criterion(item.get("time"))
       else "<i>без описания</i>"
   )
+  cat_key = item.get("category")
 
   markup = telebot.types.InlineKeyboardMarkup(row_width=2)
   markup.add(
@@ -4191,12 +4210,23 @@ def admin_edit_item_start(call):
           "🎨 Кнопки цветов", callback_data=f"var_menu_{item_id}"
       )
   )
+  if cat_key and cat_key in CATEGORIES:
+    markup.add(
+        telebot.types.InlineKeyboardButton(
+            f"🔙 К категории «{CATEGORIES[cat_key]}»",
+            callback_data=f"cat_{cat_key}_0",
+        )
+    )
   markup.add(
-      telebot.types.InlineKeyboardButton("🔙 Отмена", callback_data="catalog")
+      telebot.types.InlineKeyboardButton(
+          "📋 К списку товаров", callback_data="admin_edit_list"
+      )
   )
 
+  notice_block = f"<i>{escape_html(notice)}</i>\n\n" if notice else ""
   text = (
       f"✏️ <b>Редактирование товара:</b> {escape_html(item.get('name'))}\n"
+      f"{notice_block}"
       f"💵 Цена: {price_txt}\n"
       f"🧵 Материал: {mat_txt}\n"
       f"🔮 Значение: {mean_txt}\n"
@@ -4204,27 +4234,158 @@ def admin_edit_item_start(call):
       f"⏱ Срок: {time_txt}\n\n"
       f"Что именно ты хочешь изменить или убрать?"
   )
-  send_or_edit_admin_prompt(chat_id, call.message.message_id, text, markup)
+  send_or_edit_admin_prompt(chat_id, message_id, text, markup)
 
 
-def _apply_product_field_update(chat_id, item_id, field, val):
+@bot.callback_query_handler(
+    func=lambda call: call.data == "admin_edit_list"
+    and call.from_user.id == ADMIN_ID
+)
+def on_admin_edit_list(call):
+  bot.answer_callback_query(call.id)
+  admin_states.pop(call.message.chat.id, None)
+  picker_txt, picker_kb = _build_edit_picker_ui()
+  send_or_edit_admin_prompt(
+      call.message.chat.id, call.message.message_id, picker_txt, picker_kb
+  )
+
+
+@bot.callback_query_handler(
+    func=lambda call: call.data.startswith("edit_item_")
+    and call.from_user.id == ADMIN_ID
+)
+def admin_edit_item_start(call):
+  item_id = call.data.replace("edit_item_", "", 1)
+  bot.answer_callback_query(call.id)
+  chat_id = call.message.chat.id
+
+  products = load_products()
+  if item_id not in products:
+    bot.send_message(chat_id, "❌ Товар не найден в базе.")
+    return
+
+  admin_states[chat_id] = {
+      "step": "edit_field",
+      "item_id": item_id,
+      "msg_id": call.message.message_id,
+  }
+  _render_product_edit_menu(
+      chat_id, call.message.message_id, item_id, products_dict=products
+  )
+
+
+def _apply_product_field_update(
+    chat_id, item_id, field, val, message_id=None, notice="Сохранено"
+):
   try:
     url = f"{SUPABASE_URL}/rest/v1/products?id=eq.{item_id}"
     payload = {field: val}
     res = requests.patch(url, headers=HEADERS, json=payload, timeout=10)
     if res.status_code in [200, 204]:
-      bot.send_message(
-          chat_id,
-          "✅ Товар успешно обновлен! Остальные товары в базе не затронуты.",
-          reply_markup=get_reply_markup(ADMIN_ID),
-      )
-    else:
-      bot.send_message(chat_id, f"❌ Ошибка обновления: {res.text}")
+      clear_user_states(chat_id)
+      products = load_products()
+      if message_id:
+        _render_product_edit_menu(
+            chat_id, message_id, item_id, products_dict=products, notice=notice
+        )
+      else:
+        text, markup = _render_product_edit_menu_data(
+            item_id, products=products, notice=notice
+        )
+        if text:
+          bot.send_message(
+              chat_id, text, parse_mode="HTML", reply_markup=markup
+          )
+      return
+    bot.send_message(chat_id, f"❌ Ошибка обновления: {res.text}")
   except Exception as e:
     bot.send_message(chat_id, f"❌ Ошибка: {e}")
 
-  clear_user_states(chat_id)
-  show_main_menu(chat_id, user_id=ADMIN_ID)
+
+def _render_product_edit_menu_data(item_id, products=None, notice=None):
+  p_map = products if products is not None else load_products()
+  item = p_map.get(item_id)
+  if not item:
+    return None, None
+  variants = get_item_color_variants(item_id, item)
+  vars_str = ", ".join(variants) if variants else "нет"
+  price_txt = (
+      f"{escape_html(item.get('price'))} ₽"
+      if item.get("price") is not None
+      else "<i>без описания</i>"
+  )
+  mat_txt = (
+      escape_html(item.get("material"))
+      if not is_empty_criterion(item.get("material"))
+      else "<i>без описания</i>"
+  )
+  mean_txt = (
+      escape_html(item.get("meaning"))
+      if not is_empty_criterion(item.get("meaning"))
+      else "<i>без описания</i>"
+  )
+  time_txt = (
+      escape_html(item.get("time"))
+      if not is_empty_criterion(item.get("time"))
+      else "<i>без описания</i>"
+  )
+  cat_key = item.get("category")
+
+  markup = telebot.types.InlineKeyboardMarkup(row_width=2)
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "📝 Название", callback_data=f"edit_field_name_{item_id}"
+      ),
+      telebot.types.InlineKeyboardButton(
+          "💵 Цена", callback_data=f"edit_field_price_{item_id}"
+      ),
+  )
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "🧵 Материал", callback_data=f"edit_field_material_{item_id}"
+      ),
+      telebot.types.InlineKeyboardButton(
+          "🔮 Значение", callback_data=f"edit_field_meaning_{item_id}"
+      ),
+  )
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "⏱ Срок", callback_data=f"edit_field_time_{item_id}"
+      ),
+      telebot.types.InlineKeyboardButton(
+          "🖼 Фото", callback_data=f"edit_field_photo_{item_id}"
+      ),
+  )
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "🎨 Кнопки цветов", callback_data=f"var_menu_{item_id}"
+      )
+  )
+  if cat_key and cat_key in CATEGORIES:
+    markup.add(
+        telebot.types.InlineKeyboardButton(
+            f"🔙 К категории «{CATEGORIES[cat_key]}»",
+            callback_data=f"cat_{cat_key}_0",
+        )
+    )
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "📋 К списку товаров", callback_data="admin_edit_list"
+      )
+  )
+
+  notice_block = f"<i>{escape_html(notice)}</i>\n\n" if notice else ""
+  text = (
+      f"✏️ <b>Редактирование товара:</b> {escape_html(item.get('name'))}\n"
+      f"{notice_block}"
+      f"💵 Цена: {price_txt}\n"
+      f"🧵 Материал: {mat_txt}\n"
+      f"🔮 Значение: {mean_txt}\n"
+      f"🎨 Кнопки цветов: <b>{escape_html(vars_str)}</b>\n"
+      f"⏱ Срок: {time_txt}\n\n"
+      f"Что именно ты хочешь изменить или убрать?"
+  )
+  return text, markup
 
 
 @bot.callback_query_handler(
@@ -4239,7 +4400,14 @@ def admin_edit_clear_field(call):
   if field not in EDITABLE_FIELD_LABELS or field == "name":
     return
   bot.answer_callback_query(call.id, "Очищено")
-  _apply_product_field_update(call.message.chat.id, item_id, field, None)
+  _apply_product_field_update(
+      call.message.chat.id,
+      item_id,
+      field,
+      None,
+      message_id=call.message.message_id,
+      notice="Поле очищено",
+  )
 
 
 @bot.callback_query_handler(
@@ -4260,13 +4428,22 @@ def admin_edit_field_choose(call):
       "step": "save_edit",
       "item_id": item_id,
       "field": field,
+      "msg_id": call.message.message_id,
   }
   field_label = EDITABLE_FIELD_LABELS[field]
-  markup = None
+  markup = telebot.types.InlineKeyboardMarkup(row_width=1)
   if field != "name":
-    markup = _skip_markup(
-        f"edit_clear_{field}_{item_id}", "🗑 Без описания / убрать"
+    markup.add(
+        telebot.types.InlineKeyboardButton(
+            "🗑 Без описания / убрать",
+            callback_data=f"edit_clear_{field}_{item_id}",
+        )
     )
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "🔙 Назад к товару", callback_data=f"edit_item_{item_id}"
+      )
+  )
 
   if field == "photo":
     text = (
@@ -4294,19 +4471,17 @@ def admin_edit_field_choose(call):
 )
 def admin_save_edited_field(message):
   chat_id = message.chat.id
-  if message.text and message.text.strip().lower() in ("/cancel", "отмена"):
-    clear_user_states(chat_id)
-    bot.send_message(
-        chat_id,
-        "Редактирование отменено.",
-        reply_markup=get_reply_markup(ADMIN_ID),
-    )
-    show_main_menu(chat_id, user_id=ADMIN_ID)
-    return
-
   state = admin_states[chat_id]
   item_id = state["item_id"]
   field = state["field"]
+  msg_id = state.get("msg_id")
+
+  if message.text and message.text.strip().lower() in ("/cancel", "отмена"):
+    clear_user_states(chat_id)
+    _render_product_edit_menu(
+        chat_id, msg_id, item_id, notice="Редактирование отменено"
+    )
+    return
 
   if field == "photo":
     if message.photo:
@@ -4345,7 +4520,7 @@ def admin_save_edited_field(message):
     else:
       val = raw_val
 
-  _apply_product_field_update(chat_id, item_id, field, val)
+  _apply_product_field_update(chat_id, item_id, field, val, message_id=msg_id)
 
 
 @bot.callback_query_handler(func=lambda call: call.data == "catalog")
