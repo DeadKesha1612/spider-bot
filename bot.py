@@ -40,8 +40,10 @@ HEADERS = {
     "Prefer": "return=representation",
 }
 
+EMPTY_TOKENS = {"-", "—", "–", "нет", "без", "пропустить", "пусто"}
+
 user_carts = {}
-user_selected_colors = {}  # {(chat_id, item_id): "Патина"}
+user_selected_colors = {}
 checkout_states = {}
 admin_states = {}
 channel_publish_states = {}
@@ -181,7 +183,31 @@ ELASTIC_PATTERN_OPTIONS = [
 ]
 
 
-# --- ВАРИАНТЫ ЦВЕТОВ У ТОВАРОВ (КНОПКИ ПОД КАРТОЧКОЙ) ---
+def is_empty_criterion(text):
+  if text is None:
+    return True
+  cleaned = str(text).strip().lower()
+  return not cleaned or cleaned in EMPTY_TOKENS
+
+
+def build_material_string(material_val, color_val):
+  mat = None if is_empty_criterion(material_val) else str(material_val).strip()
+  col = None if is_empty_criterion(color_val) else str(color_val).strip()
+  if mat and col:
+    return f"{mat}, Цвет: {col}"
+  if mat:
+    return mat
+  if col:
+    return f"Цвет: {col}"
+  return None
+
+
+def _skip_markup(callback_data, label="⏭ Без описания"):
+  kb = telebot.types.InlineKeyboardMarkup()
+  kb.add(telebot.types.InlineKeyboardButton(label, callback_data=callback_data))
+  return kb
+
+
 def _parse_variants_raw(raw):
   if not raw:
     return []
@@ -208,9 +234,7 @@ def _load_local_variants():
       with open(PRODUCT_VARIANTS_FILE, "r", encoding="utf-8") as f:
         data = json.load(f)
         if isinstance(data, dict):
-          return {
-              str(k): _parse_variants_raw(v) for k, v in data.items()
-          }
+          return {str(k): _parse_variants_raw(v) for k, v in data.items()}
     except Exception as e:
       print(f"Ошибка чтения локальных вариантов цветов: {e}")
   return {}
@@ -250,7 +274,6 @@ def set_item_color_variants(item_id, variants_list):
   local_map[sid] = cleaned
   _save_local_variants(local_map)
 
-  # Пробуем обновить колонку color_variants в Supabase, если она есть
   try:
     url = f"{SUPABASE_URL}/rest/v1/products?id=eq.{sid}"
     requests.patch(
@@ -264,7 +287,6 @@ def set_item_color_variants(item_id, variants_list):
   return cleaned
 
 
-# --- СПРАВОЧНИК МАТЕРИАЛОВ И БУСИН ДЛЯ КАСТОМОВ И БУСИН ---
 def _default_custom_catalog():
   return {
       "colors": [dict(x) for x in DEFAULT_PARACORD_COLORS],
@@ -392,7 +414,7 @@ def delete_custom_catalog_entry(kind, index):
 
 
 def add_bead_to_main_beads_category(
-    name, photo_id, price, material="Ручная работа / литьё", time_str="2-4 дня"
+    name, photo_id, price, material=None, time_str=None
 ):
   generated_id = str(uuid.uuid4())
   payload = {
@@ -400,9 +422,9 @@ def add_bead_to_main_beads_category(
       "category": "beads",
       "name": name,
       "price": int(price),
-      "material": material,
+      "material": None if is_empty_criterion(material) else material,
       "meaning": None,
-      "time": time_str,
+      "time": None if is_empty_criterion(time_str) else time_str,
       "photo": photo_id,
   }
   try:
@@ -470,7 +492,9 @@ def load_products():
       for row in rows:
         p_id = str(row.get("id"))
         db_vars = _parse_variants_raw(row.get("color_variants"))
-        variants = local_variants.get(p_id) if p_id in local_variants else db_vars
+        variants = (
+            local_variants.get(p_id) if p_id in local_variants else db_vars
+        )
         products_dict[p_id] = {
             "category": row.get("category"),
             "name": row.get("name"),
@@ -609,7 +633,6 @@ def update_order_status_in_db(order_id, new_status):
     print(f"Ошибка обновления статуса заказа в БД: {e}")
 
 
-# --- РАСПИСАНИЕ АВТОПОСТОВ ("БУДИЛЬНИКИ") ---
 def normalize_time_str(raw_text):
   if not raw_text:
     return None
@@ -774,7 +797,6 @@ def send_order_to_admin(order_id, chat_id, user_info, cart, total):
     print(f"Ошибка отправки уведомления админу: {e}")
 
 
-# --- АДМИНКА: СПРАВОЧНИК МАТЕРИАЛОВ И БУСИН ---
 def build_catalog_manager_menu(notice=None):
   cat = load_custom_catalog()
   lines = ["🧩 <b>Материалы и бусины для кастомов и каталога</b>\n"]
@@ -1197,7 +1219,6 @@ def handle_cm_steps_text_or_photo(message):
     _finalize_cm_entry(chat_id, add_to_shop=True, shop_price=price)
 
 
-# --- КОНСТРУКТОР КАСТОМОВ: БРАСЛЕТ И БРЕЛОК / ТЕМЛЯК ---
 def _send_or_edit_custom(chat_id, message_id, text, reply_markup=None):
   try:
     bot.edit_message_text(
@@ -1986,7 +2007,6 @@ def handle_admin_users(message):
   )
 
 
-# --- АДМИНКА: ПУБЛИКАЦИЯ ТОВАРА ИЛИ ПОПОЛНЕНИЯ КАТЕГОРИИ В КАНАЛ ---
 def _stable_pick(seed_text, options):
   if not options:
     return ""
@@ -2021,7 +2041,11 @@ def _collect_unique_photos(items):
 
 def _build_item_hook(item):
   seed = f"{item.get('name')}|{item.get('meaning')}|{item.get('material')}"
-  meaning = (item.get("meaning") or "").strip()
+  meaning = (
+      None
+      if is_empty_criterion(item.get("meaning"))
+      else str(item.get("meaning")).strip()
+  )
 
   if _is_single_rune(item):
     if meaning:
@@ -2114,17 +2138,18 @@ def build_channel_post_text(item):
   variants = _parse_variants_raw(item.get("color_variants"))
 
   lines = [f"🕸 <b>{name}</b>", f"<i>{hook}</i>", ""]
-  if item.get("material"):
+  if not is_empty_criterion(item.get("material")):
     lines.append(f"🧵 Материал: {escape_html(item.get('material'))}")
   if variants:
     lines.append(
         "🎨 Варианты исполнения:"
         f" <b>{escape_html(', '.join(variants))}</b>"
     )
-  if item.get("meaning"):
+  if not is_empty_criterion(item.get("meaning")):
     lines.append(f"🔮 Значение: {escape_html(item.get('meaning'))}")
-  lines.append(f"💵 Цена: <b>{escape_html(item.get('price', 0))} ₽</b>")
-  if item.get("time"):
+  if item.get("price") is not None:
+    lines.append(f"💵 Цена: <b>{escape_html(item.get('price'))} ₽</b>")
+  if not is_empty_criterion(item.get("time")):
     lines.append(f"⏱ Срок изготовления: {escape_html(item.get('time'))}")
 
   if custom_note:
@@ -2175,7 +2200,6 @@ def build_category_restock_text(cat_key, cat_items):
   return "\n".join(lines)
 
 
-# --- АВТОПОСТИНГ ПО РАСПИСАНИЮ БЕЗ ПОВТОРОВ (1-3 ТОВАРА) ---
 def get_posted_product_ids():
   try:
     url = f"{SUPABASE_URL}/rest/v1/channel_posted_products?select=product_id"
@@ -2268,9 +2292,21 @@ def build_auto_digest_text(batch):
   for idx, item in enumerate(batch, 1):
     name = escape_html(item.get("name", "Товар"))
     price = escape_html(item.get("price", 0))
-    meaning = (item.get("meaning") or "").strip()
-    material = (item.get("material") or "").strip()
-    time_val = (item.get("time") or "").strip()
+    meaning = (
+        None
+        if is_empty_criterion(item.get("meaning"))
+        else str(item.get("meaning")).strip()
+    )
+    material = (
+        None
+        if is_empty_criterion(item.get("material"))
+        else str(item.get("material")).strip()
+    )
+    time_val = (
+        None
+        if is_empty_criterion(item.get("time"))
+        else str(item.get("time")).strip()
+    )
 
     if _is_single_rune(item):
       has_single_rune = True
@@ -2357,7 +2393,6 @@ def autopost_scheduler_loop():
     time.sleep(20)
 
 
-# --- ИНТЕРФЕЙС НАСТРОЙКИ БУДИЛЬНИКОВ АВТОПОСТИНГА ---
 def build_schedules_menu(chat_id, notice=None):
   schedules = load_autopost_schedules()
   enabled_times = [s["time_str"] for s in schedules if s.get("enabled")]
@@ -2866,7 +2901,182 @@ def back_to_menu(call):
   )
 
 
-# --- АДМИНКА: ДОБАВЛЕНИЕ ТОВАРА (ПОШАГОВО) ---
+def _prompt_add_material(chat_id):
+  admin_states[chat_id]["step"] = "material"
+  bot.send_message(
+      chat_id,
+      "🧵 Введи <b>материал</b> (например: <code>Эпоксидная смола</code>)"
+      " или оставь без описания:",
+      parse_mode="HTML",
+      reply_markup=_skip_markup("add_skip_material"),
+  )
+
+
+def _prompt_add_color(chat_id):
+  admin_states[chat_id]["step"] = "color"
+  bot.send_message(
+      chat_id,
+      "🎨 Введи <b>цвет</b> (например: <code>Тёмно-серый мрамор</code>)"
+      " или оставь без описания:",
+      parse_mode="HTML",
+      reply_markup=_skip_markup("add_skip_color"),
+  )
+
+
+def _prompt_after_color(chat_id):
+  st = admin_states.get(chat_id)
+  if not st:
+    return
+  if st.get("category") == "runes_single":
+    st["step"] = "meaning"
+    bot.send_message(
+        chat_id,
+        "🔮 Введи <b>значение</b> руны (например: <code>Защита, сила</code>)"
+        " или оставь без описания:",
+        parse_mode="HTML",
+        reply_markup=_skip_markup("add_skip_meaning"),
+    )
+  else:
+    st["step"] = "price"
+    bot.send_message(
+        chat_id,
+        "💵 Введи <b>цену</b> товара (только цифры, например: <code>2800</code>)"
+        " или оставь без цены:",
+        parse_mode="HTML",
+        reply_markup=_skip_markup("add_skip_price", "⏭ Без цены"),
+    )
+
+
+def _prompt_add_price(chat_id):
+  admin_states[chat_id]["step"] = "price"
+  bot.send_message(
+      chat_id,
+      "💵 Введи <b>цену</b> товара (только цифры, например: <code>2800</code>)"
+      " или оставь без цены:",
+      parse_mode="HTML",
+      reply_markup=_skip_markup("add_skip_price", "⏭ Без цены"),
+  )
+
+
+def _prompt_add_time(chat_id):
+  admin_states[chat_id]["step"] = "time"
+  bot.send_message(
+      chat_id,
+      "⏱ Введи <b>срок изготовления</b> (например: <code>2-3 дня</code>)"
+      " или оставь без описания:",
+      parse_mode="HTML",
+      reply_markup=_skip_markup("add_skip_time"),
+  )
+
+
+def _finalize_new_product(chat_id):
+  state = admin_states.get(chat_id)
+  if not state:
+    return
+
+  full_material_str = build_material_string(
+      state.get("material"), state.get("color")
+  )
+  meaning_val = (
+      None
+      if is_empty_criterion(state.get("meaning"))
+      else str(state.get("meaning")).strip()
+  )
+  time_val = (
+      None
+      if is_empty_criterion(state.get("time"))
+      else str(state.get("time")).strip()
+  )
+  price_val = state.get("price")
+
+  generated_id = str(uuid.uuid4())
+  try:
+    url = f"{SUPABASE_URL}/rest/v1/products"
+    payload = {
+        "id": generated_id,
+        "category": state["category"],
+        "name": state["name"],
+        "price": price_val,
+        "material": full_material_str,
+        "meaning": meaning_val,
+        "time": time_val,
+        "photo": state.get("photo"),
+    }
+    res = requests.post(url, headers=HEADERS, json=payload, timeout=10)
+    if res.status_code in [200, 201]:
+      if state["category"] == "beads":
+        cat_data = load_custom_catalog()
+        cat_data["beads"].append({
+            "id": f"bead_{uuid.uuid4().hex[:8]}",
+            "name": state["name"],
+            "photo": state.get("photo"),
+            "extra_price": 0,
+            "for_bracelet": True,
+            "for_lanyard": True,
+        })
+        _save_local_custom_catalog(cat_data)
+
+      markup = telebot.types.InlineKeyboardMarkup()
+      markup.add(
+          telebot.types.InlineKeyboardButton(
+              "🚀 Да, запустить дроп",
+              callback_data=f"broadcast_yes_{generated_id}",
+          ),
+          telebot.types.InlineKeyboardButton(
+              "🙅‍♂️ Нет", callback_data="broadcast_no"
+          ),
+      )
+      bot.send_message(
+          chat_id,
+          (
+              "✅ Товар успешно добавлен в базу!\n\n**Опубликовать новинку в"
+              " канал и разослать клиентам?**"
+          ),
+          parse_mode="Markdown",
+          reply_markup=markup,
+      )
+    else:
+      bot.send_message(chat_id, f"❌ Ошибка сохранения в БД: {res.text}")
+      show_main_menu(chat_id, user_id=ADMIN_ID)
+  except Exception as e:
+    bot.send_message(chat_id, f"❌ Ошибка: {e}")
+    show_main_menu(chat_id, user_id=ADMIN_ID)
+
+  clear_user_states(chat_id)
+
+
+@bot.callback_query_handler(
+    func=lambda call: call.data.startswith("add_skip_")
+    and call.from_user.id == ADMIN_ID
+)
+def handle_add_skip_criterion(call):
+  bot.answer_callback_query(call.id, "Без описания")
+  chat_id = call.message.chat.id
+  st = admin_states.get(chat_id)
+  if not st:
+    return
+  crit = call.data.replace("add_skip_", "", 1)
+
+  if crit == "photo" and st.get("step") == "photo":
+    st["photo"] = None
+    _prompt_add_material(chat_id)
+  elif crit == "material" and st.get("step") == "material":
+    st["material"] = None
+    _prompt_add_color(chat_id)
+  elif crit == "color" and st.get("step") == "color":
+    st["color"] = None
+    _prompt_after_color(chat_id)
+  elif crit == "meaning" and st.get("step") == "meaning":
+    st["meaning"] = None
+    _prompt_add_price(chat_id)
+  elif crit == "price" and st.get("step") == "price":
+    st["price"] = None
+    _prompt_add_time(chat_id)
+  elif crit == "time" and st.get("step") == "time":
+    st["time"] = None
+    _finalize_new_product(chat_id)
+
+
 @bot.message_handler(
     func=lambda msg: msg.text == "➕ Добавить товар"
     and msg.from_user.id == ADMIN_ID
@@ -2923,10 +3133,17 @@ def admin_step_name(message):
   if message.text.startswith("/"):
     clear_user_states(chat_id)
     return
-  admin_states[chat_id]["name"] = message.text.strip()
+  val = (message.text or "").strip()
+  if not val:
+    bot.send_message(chat_id, "❌ Введи название товара.")
+    return
+  admin_states[chat_id]["name"] = val
   admin_states[chat_id]["step"] = "photo"
   bot.send_message(
-      chat_id, "📸 Пришли **фотографию** товара:", parse_mode="Markdown"
+      chat_id,
+      "📸 Пришли <b>фотографию</b> товара или оставь без фото:",
+      parse_mode="HTML",
+      reply_markup=_skip_markup("add_skip_photo", "⏭ Без фото"),
   )
 
 
@@ -2946,22 +3163,18 @@ def admin_step_photo(message):
     if message.text.startswith("/"):
       clear_user_states(chat_id)
       return
-    if message.text.strip().lower() == "нет":
+    if is_empty_criterion(message.text):
       admin_states[chat_id]["photo"] = None
     else:
       bot.send_message(
-          chat_id, "❌ Пожалуйста, отправь фото картинкой (или напиши «нет»):"
+          chat_id,
+          "❌ Пришли фото картинкой или нажми «Без фото» / напиши «-».",
       )
       return
   else:
     return
 
-  admin_states[chat_id]["step"] = "material"
-  bot.send_message(
-      chat_id,
-      "🧵 Введи **материал** (например: Эпоксидная смола):",
-      parse_mode="Markdown",
-  )
+  _prompt_add_material(chat_id)
 
 
 @bot.message_handler(
@@ -2971,17 +3184,12 @@ def admin_step_photo(message):
 )
 def admin_step_material(message):
   chat_id = message.chat.id
-  text = message.text.strip()
+  text = (message.text or "").strip()
   if text.startswith("/"):
     clear_user_states(chat_id)
     return
-  admin_states[chat_id]["material"] = text
-  admin_states[chat_id]["step"] = "color"
-  bot.send_message(
-      chat_id,
-      "🎨 Введи **цвет** (например: Тёмно-серый мрамор):",
-      parse_mode="Markdown",
-  )
+  admin_states[chat_id]["material"] = None if is_empty_criterion(text) else text
+  _prompt_add_color(chat_id)
 
 
 @bot.message_handler(
@@ -2991,26 +3199,12 @@ def admin_step_material(message):
 )
 def admin_step_color(message):
   chat_id = message.chat.id
-  text = message.text.strip()
+  text = (message.text or "").strip()
   if text.startswith("/"):
     clear_user_states(chat_id)
     return
-  admin_states[chat_id]["color"] = text
-
-  if admin_states[chat_id].get("category") == "runes_single":
-    admin_states[chat_id]["step"] = "meaning"
-    bot.send_message(
-        chat_id,
-        "🔮 Введи **значение** руны (например: Защита, сила, прорыв):",
-        parse_mode="Markdown",
-    )
-  else:
-    admin_states[chat_id]["step"] = "price"
-    bot.send_message(
-        chat_id,
-        "💵 Введи **цену** товара (только цифры, например: 2800):",
-        parse_mode="Markdown",
-    )
+  admin_states[chat_id]["color"] = None if is_empty_criterion(text) else text
+  _prompt_after_color(chat_id)
 
 
 @bot.message_handler(
@@ -3020,17 +3214,12 @@ def admin_step_color(message):
 )
 def admin_step_meaning(message):
   chat_id = message.chat.id
-  text = message.text.strip()
+  text = (message.text or "").strip()
   if text.startswith("/"):
     clear_user_states(chat_id)
     return
-  admin_states[chat_id]["meaning"] = text
-  admin_states[chat_id]["step"] = "price"
-  bot.send_message(
-      chat_id,
-      "💵 Введи **цену** товара (только цифры, например: 2800):",
-      parse_mode="Markdown",
-  )
+  admin_states[chat_id]["meaning"] = None if is_empty_criterion(text) else text
+  _prompt_add_price(chat_id)
 
 
 @bot.message_handler(
@@ -3040,20 +3229,24 @@ def admin_step_meaning(message):
 )
 def admin_step_price(message):
   chat_id = message.chat.id
-  text = message.text.strip()
+  text = (message.text or "").strip()
   if text.startswith("/"):
     clear_user_states(chat_id)
     return
+  if is_empty_criterion(text):
+    admin_states[chat_id]["price"] = None
+    _prompt_add_time(chat_id)
+    return
+  cleaned = text.replace("₽", "").replace(" ", "")
   try:
-    admin_states[chat_id]["price"] = int(text)
-    admin_states[chat_id]["step"] = "time"
+    admin_states[chat_id]["price"] = int(cleaned)
+    _prompt_add_time(chat_id)
+  except ValueError:
     bot.send_message(
         chat_id,
-        "⏱ Введи **срок изготовления** (например: 2-3 дня):",
-        parse_mode="Markdown",
+        "❌ Цена должна быть числом. Введи цену или нажми «Без цены»:",
+        reply_markup=_skip_markup("add_skip_price", "⏭ Без цены"),
     )
-  except ValueError:
-    bot.send_message(chat_id, "❌ Цена должна быть числом. Введи цену повторно:")
 
 
 @bot.message_handler(
@@ -3063,72 +3256,14 @@ def admin_step_price(message):
 )
 def admin_step_time(message):
   chat_id = message.chat.id
-  text = message.text.strip()
+  text = (message.text or "").strip()
   if text.startswith("/"):
     clear_user_states(chat_id)
     return
-
-  state = admin_states[chat_id]
-  state["time"] = text
-  full_material_str = f"{state['material']}, Цвет: {state['color']}"
-  generated_id = str(uuid.uuid4())
-
-  try:
-    url = f"{SUPABASE_URL}/rest/v1/products"
-    payload = {
-        "id": generated_id,
-        "category": state["category"],
-        "name": state["name"],
-        "price": state["price"],
-        "material": full_material_str,
-        "meaning": state.get("meaning"),
-        "time": state["time"],
-        "photo": state["photo"],
-    }
-    res = requests.post(url, headers=HEADERS, json=payload, timeout=10)
-    if res.status_code in [200, 201]:
-      if state["category"] == "beads":
-        cat_data = load_custom_catalog()
-        cat_data["beads"].append({
-            "id": f"bead_{uuid.uuid4().hex[:8]}",
-            "name": state["name"],
-            "photo": state["photo"],
-            "extra_price": 0,
-            "for_bracelet": True,
-            "for_lanyard": True,
-        })
-        _save_local_custom_catalog(cat_data)
-
-      markup = telebot.types.InlineKeyboardMarkup()
-      markup.add(
-          telebot.types.InlineKeyboardButton(
-              "🚀 Да, запустить дроп",
-              callback_data=f"broadcast_yes_{generated_id}",
-          ),
-          telebot.types.InlineKeyboardButton(
-              "🙅‍♂️ Нет", callback_data="broadcast_no"
-          ),
-      )
-      bot.send_message(
-          chat_id,
-          (
-              "✅ Товар успешно добавлен в базу!\n\n**Опубликовать новинку в"
-              " канал и разослать клиентам?**"
-          ),
-          parse_mode="Markdown",
-          reply_markup=markup,
-      )
-    else:
-      bot.send_message(chat_id, f"❌ Ошибка сохранения в БД: {res.text}")
-      show_main_menu(chat_id, user_id=ADMIN_ID)
-  except Exception as e:
-    bot.send_message(chat_id, f"❌ Ошибка: {e}")
-    show_main_menu(chat_id, user_id=ADMIN_ID)
-
-  clear_user_states(chat_id)
+  admin_states[chat_id]["time"] = None if is_empty_criterion(text) else text
+  _finalize_new_product(chat_id)
 
 
-# --- ОБРАБОТКА КНОПОК РАССЫЛКИ ---
 @bot.callback_query_handler(
     func=lambda call: call.data.startswith("broadcast_")
     and call.from_user.id == ADMIN_ID
@@ -3155,19 +3290,7 @@ def handle_broadcast_decision(call):
     show_main_menu(chat_id, user_id=ADMIN_ID)
     return
 
-  meaning_line = (
-      f"🔮 Значение: {item.get('meaning')}\n" if item.get("meaning") else ""
-  )
-  post_text = (
-      f"🔥 **НОВИНКА В МАСТЕРСКОЙ!** 🔥\n\n"
-      f"📌 **{item.get('name')}**\n\n"
-      f"🧵 Материал: {item.get('material')}\n"
-      f"{meaning_line}"
-      f"💵 Цена: {item.get('price')} ₽\n"
-      f"⏱ Срок изготовления: {item.get('time')}\n\n"
-      f"Заглядывай в каталог бота, чтобы оформить заказ!"
-  )
-
+  post_text = build_channel_post_text(item)
   bot_username = bot.get_me().username
   channel_markup = telebot.types.InlineKeyboardMarkup()
   channel_markup.add(
@@ -3182,14 +3305,14 @@ def handle_broadcast_decision(call):
           CHANNEL_USERNAME,
           item.get("photo"),
           caption=post_text,
-          parse_mode="Markdown",
+          parse_mode="HTML",
           reply_markup=channel_markup,
       )
     else:
       bot.send_message(
           CHANNEL_USERNAME,
           post_text,
-          parse_mode="Markdown",
+          parse_mode="HTML",
           reply_markup=channel_markup,
       )
   except Exception as e:
@@ -3197,6 +3320,9 @@ def handle_broadcast_decision(call):
 
   all_users = get_all_users()
   success_count = 0
+  price_part = (
+      f" ({item.get('price')} ₽)" if item.get("price") is not None else ""
+  )
 
   for row in all_users:
     uid = row.get("chat_id") if isinstance(row, dict) else row
@@ -3205,8 +3331,7 @@ def handle_broadcast_decision(call):
     try:
       client_msg = (
           f"🔥 **Пополнение в Храме Паука!**\n\nДоступна новинка:"
-          f" *{item.get('name')}* ({item.get('price')} ₽).\nЗацени в каталоге"
-          " бота!"
+          f" *{item.get('name')}*{price_part}.\nЗацени в каталоге бота!"
       )
       bot.send_message(int(uid), client_msg, parse_mode="Markdown")
       success_count += 1
@@ -3224,7 +3349,6 @@ def handle_broadcast_decision(call):
   show_main_menu(chat_id, user_id=ADMIN_ID)
 
 
-# --- АДМИНКА: УДАЛЕНИЕ, РЕДАКТИРОВАНИЕ И КНОПКИ ЦВЕТОВ ТОВАРА ---
 def send_or_edit_admin_prompt(chat_id, message_id, text, reply_markup=None):
   try:
     bot.edit_message_text(
@@ -3422,6 +3546,26 @@ def admin_edit_item_start(call):
   admin_states[chat_id] = {"step": "edit_field", "item_id": item_id}
   variants = get_item_color_variants(item_id, item)
   vars_str = ", ".join(variants) if variants else "нет"
+  price_txt = (
+      f"{escape_html(item.get('price'))} ₽"
+      if item.get("price") is not None
+      else "<i>без описания</i>"
+  )
+  mat_txt = (
+      escape_html(item.get("material"))
+      if not is_empty_criterion(item.get("material"))
+      else "<i>без описания</i>"
+  )
+  mean_txt = (
+      escape_html(item.get("meaning"))
+      if not is_empty_criterion(item.get("meaning"))
+      else "<i>без описания</i>"
+  )
+  time_txt = (
+      escape_html(item.get("time"))
+      if not is_empty_criterion(item.get("time"))
+      else "<i>без описания</i>"
+  )
 
   markup = telebot.types.InlineKeyboardMarkup(row_width=2)
   markup.add(
@@ -3459,13 +3603,49 @@ def admin_edit_item_start(call):
 
   text = (
       f"✏️ <b>Редактирование товара:</b> {escape_html(item.get('name'))}\n"
-      f"💵 Цена: {escape_html(item.get('price'))} ₽\n"
-      f"🧵 Материал: {escape_html(item.get('material'))}\n"
+      f"💵 Цена: {price_txt}\n"
+      f"🧵 Материал: {mat_txt}\n"
+      f"🔮 Значение: {mean_txt}\n"
       f"🎨 Кнопки цветов: <b>{escape_html(vars_str)}</b>\n"
-      f"⏱ Срок: {escape_html(item.get('time'))}\n\n"
-      f"Что именно ты хочешь изменить?"
+      f"⏱ Срок: {time_txt}\n\n"
+      f"Что именно ты хочешь изменить или убрать?"
   )
   send_or_edit_admin_prompt(chat_id, call.message.message_id, text, markup)
+
+
+def _apply_product_field_update(chat_id, item_id, field, val):
+  try:
+    url = f"{SUPABASE_URL}/rest/v1/products?id=eq.{item_id}"
+    payload = {field: val}
+    res = requests.patch(url, headers=HEADERS, json=payload, timeout=10)
+    if res.status_code in [200, 204]:
+      bot.send_message(
+          chat_id,
+          "✅ Товар успешно обновлен! Остальные товары в базе не затронуты.",
+          reply_markup=get_reply_markup(ADMIN_ID),
+      )
+    else:
+      bot.send_message(chat_id, f"❌ Ошибка обновления: {res.text}")
+  except Exception as e:
+    bot.send_message(chat_id, f"❌ Ошибка: {e}")
+
+  clear_user_states(chat_id)
+  show_main_menu(chat_id, user_id=ADMIN_ID)
+
+
+@bot.callback_query_handler(
+    func=lambda call: call.data.startswith("edit_clear_")
+    and call.from_user.id == ADMIN_ID
+)
+def admin_edit_clear_field(call):
+  rest = call.data.replace("edit_clear_", "", 1)
+  if "_" not in rest:
+    return
+  field, item_id = rest.split("_", 1)
+  if field not in EDITABLE_FIELD_LABELS or field == "name":
+    return
+  bot.answer_callback_query(call.id, "Очищено")
+  _apply_product_field_update(call.message.chat.id, item_id, field, None)
 
 
 @bot.callback_query_handler(
@@ -3488,17 +3668,28 @@ def admin_edit_field_choose(call):
       "field": field,
   }
   field_label = EDITABLE_FIELD_LABELS[field]
+  markup = None
+  if field != "name":
+    markup = _skip_markup(
+        f"edit_clear_{field}_{item_id}", "🗑 Без описания / убрать"
+    )
+
   if field == "photo":
     text = (
-        "📸 Пришли <b>новое фото</b> для этого товара "
-        "(или напиши <code>/cancel</code> для отмены):"
+        "📸 Пришли <b>новое фото</b> для этого товара, нажми «Без описания /"
+        " убрать» или напиши <code>/cancel</code> для отмены:"
     )
   else:
-    text = (
-        f"✍️ Введи новое значение для поля <b>{escape_html(field_label)}</b> "
-        f"(или напиши <code>/cancel</code> для отмены):"
+    clear_hint = (
+        " (или нажми «Без описания / убрать» / напиши <code>-</code>)"
+        if field != "name"
+        else ""
     )
-  send_or_edit_admin_prompt(chat_id, call.message.message_id, text)
+    text = (
+        f"✍️ Введи новое значение для поля <b>{escape_html(field_label)}</b>"
+        f"{clear_hint}\nИли напиши <code>/cancel</code> для отмены:"
+    )
+  send_or_edit_admin_prompt(chat_id, call.message.message_id, text, markup)
 
 
 @bot.message_handler(
@@ -3526,42 +3717,43 @@ def admin_save_edited_field(message):
   if field == "photo":
     if message.photo:
       val = message.photo[-1].file_id
+    elif message.text and is_empty_criterion(message.text):
+      val = None
     else:
-      bot.send_message(chat_id, "❌ Пришли именно картинку!")
+      bot.send_message(
+          chat_id,
+          "❌ Пришли картинку или нажми «Без описания / убрать».",
+          reply_markup=_skip_markup(
+              f"edit_clear_photo_{item_id}", "🗑 Без описания / убрать"
+          ),
+      )
       return
   else:
     if not message.text or not message.text.strip():
       bot.send_message(chat_id, "❌ Значение не может быть пустым.")
       return
-    val = message.text.strip()
-    if field == "price":
-      cleaned = val.replace("₽", "").replace(" ", "")
+    raw_val = message.text.strip()
+    if field != "name" and is_empty_criterion(raw_val):
+      val = None
+    elif field == "price":
+      cleaned = raw_val.replace("₽", "").replace(" ", "")
       try:
         val = int(cleaned)
       except ValueError:
-        bot.send_message(chat_id, "❌ Цена должна быть числом. Попробуй еще раз:")
+        bot.send_message(
+            chat_id,
+            "❌ Цена должна быть числом. Попробуй еще раз или убери цену:",
+            reply_markup=_skip_markup(
+                f"edit_clear_price_{item_id}", "🗑 Без описания / убрать"
+            ),
+        )
         return
-
-  try:
-    url = f"{SUPABASE_URL}/rest/v1/products?id=eq.{item_id}"
-    payload = {field: val}
-    res = requests.patch(url, headers=HEADERS, json=payload, timeout=10)
-    if res.status_code in [200, 204]:
-      bot.send_message(
-          chat_id,
-          "✅ Товар успешно обновлен! Остальные товары в базе не затронуты.",
-          reply_markup=get_reply_markup(ADMIN_ID),
-      )
     else:
-      bot.send_message(chat_id, f"❌ Ошибка обновления: {res.text}")
-  except Exception as e:
-    bot.send_message(chat_id, f"❌ Ошибка: {e}")
+      val = raw_val
 
-  clear_user_states(chat_id)
-  show_main_menu(chat_id, user_id=ADMIN_ID)
+  _apply_product_field_update(chat_id, item_id, field, val)
 
 
-# --- КАТАЛОГ, ВЫБОР ЦВЕТА КНОПКАМИ И ПРОСМОТР ТОВАРОВ ---
 @bot.callback_query_handler(func=lambda call: call.data == "catalog")
 def open_catalog(call):
   bot.answer_callback_query(call.id)
@@ -3679,9 +3871,7 @@ def _render_catalog_card(chat_id, message_id, from_user_id, cat_key, index):
           )
       )
     try:
-      bot.edit_message_text(
-          text, chat_id, message_id, reply_markup=markup
-      )
+      bot.edit_message_text(text, chat_id, message_id, reply_markup=markup)
     except Exception:
       bot.send_message(chat_id, text, reply_markup=markup)
     return
@@ -3691,34 +3881,45 @@ def _render_catalog_card(chat_id, message_id, from_user_id, cat_key, index):
   item_id, item = cat_items[index]
 
   name = item.get("name", "Товар")
-  price = item.get("price", 0)
-  material = item.get("material", "Не указан")
-  meaning = item.get("meaning")
-  time_val = item.get("time", "Не указан")
+  price = item.get("price")
+  material = (
+      None
+      if is_empty_criterion(item.get("material"))
+      else str(item.get("material")).strip()
+  )
+  meaning = (
+      None
+      if is_empty_criterion(item.get("meaning"))
+      else str(item.get("meaning")).strip()
+  )
+  time_val = (
+      None
+      if is_empty_criterion(item.get("time"))
+      else str(item.get("time")).strip()
+  )
   current_photo = item.get("photo")
   variants = get_item_color_variants(item_id, item)
   chosen_variant = user_selected_colors.get((chat_id, str(item_id)))
   if chosen_variant and chosen_variant not in variants:
     chosen_variant = None
 
+  material_str = f"🧵 Материал: {material}\n" if material else ""
   meaning_str = f"🔮 Значение: {meaning}\n" if meaning else ""
+  price_str = f"💵 Цена: {price} ₽\n" if price is not None else ""
+  time_str = f"⏱ Срок изготовления: {time_val}\n" if time_val else ""
   variant_str = (
       f"🎨 Выбранный цвет: {chosen_variant}\n"
       if chosen_variant
-      else (
-          f"🎨 Варианты: {', '.join(variants)}\n"
-          if variants
-          else ""
-      )
+      else (f"🎨 Варианты: {', '.join(variants)}\n" if variants else "")
   )
   text = (
       f"📌 {name}\n\n"
-      f"🧵 Материал: {material}\n"
+      f"{material_str}"
       f"{variant_str}"
       f"{meaning_str}"
-      f"💵 Цена: {price} ₽\n"
-      f"⏱ Срок изготовления: {time_val}"
-  )
+      f"{price_str}"
+      f"{time_str}"
+  ).rstrip()
 
   markup = telebot.types.InlineKeyboardMarkup(row_width=3)
   if variants:
@@ -3794,13 +3995,9 @@ def _render_catalog_card(chat_id, message_id, from_user_id, cat_key, index):
   try:
     if current_photo:
       media = telebot.types.InputMediaPhoto(current_photo, caption=text)
-      bot.edit_message_media(
-          media, chat_id, message_id, reply_markup=markup
-      )
+      bot.edit_message_media(media, chat_id, message_id, reply_markup=markup)
     else:
-      bot.edit_message_text(
-          text, chat_id, message_id, reply_markup=markup
-      )
+      bot.edit_message_text(text, chat_id, message_id, reply_markup=markup)
   except Exception:
     try:
       bot.delete_message(chat_id, message_id)
@@ -3858,7 +4055,11 @@ def view_category_item(call):
     index = int(parts[2])
 
   _render_catalog_card(
-      call.message.chat.id, call.message.message_id, call.from_user.id, cat_key, index
+      call.message.chat.id,
+      call.message.message_id,
+      call.from_user.id,
+      cat_key,
+      index,
   )
 
 
@@ -3878,6 +4079,8 @@ def add_to_cart(call):
     chosen_variant = None
 
   cart_item = dict(item)
+  if cart_item.get("price") is None:
+    cart_item["price"] = 0
   if chosen_variant:
     cart_item["name"] = f"{item.get('name')} [{chosen_variant}]"
     cart_item["selected_color"] = chosen_variant
@@ -3907,8 +4110,10 @@ def view_cart(call):
     text = "🛒 Ваш заказ:\n\n"
     total = 0
     for idx, item in enumerate(cart):
-      text += f"{idx + 1}. {item.get('name')} — {item.get('price')} ₽\n"
-      total += item.get("price", 0)
+      p = item.get("price")
+      p_txt = f"{p} ₽" if p is not None else "по договорённости"
+      text += f"{idx + 1}. {item.get('name')} — {p_txt}\n"
+      total += int(p or 0)
     text += f"\n💰 Итого: {total} ₽"
     markup.add(
         telebot.types.InlineKeyboardButton(
@@ -3932,7 +4137,9 @@ def view_cart(call):
       )
   )
   try:
-    bot.edit_message_text(text, chat_id, call.message.message_id, reply_markup=markup)
+    bot.edit_message_text(
+        text, chat_id, call.message.message_id, reply_markup=markup
+    )
   except Exception:
     bot.send_message(chat_id, text, reply_markup=markup)
 
@@ -4025,7 +4232,7 @@ def process_wrist_size_input(message):
     clear_user_states(chat_id)
 
     order_id = get_next_order_number()
-    total = sum(item.get("price", 0) for item in cart)
+    total = sum(int(item.get("price") or 0) for item in cart)
     save_order_to_db(order_id, chat_id, cart, total)
 
     bot.send_message(
@@ -4040,7 +4247,7 @@ def process_wrist_size_input(message):
 
 def finalize_direct_order(chat_id, user_obj, cart, message_id=None):
   order_id = get_next_order_number()
-  total = sum(item.get("price", 0) for item in cart)
+  total = sum(int(item.get("price") or 0) for item in cart)
   user_id = getattr(user_obj, "id", chat_id)
 
   save_order_to_db(order_id, chat_id, cart, total)
@@ -4098,7 +4305,6 @@ def mark_order_ready(call):
     print(f"Ошибка изменения кнопки у админа: {e}")
 
 
-# --- ЗАПУСК НА VPS БЕЗ RENDER ---
 if __name__ == "__main__":
   bot.remove_webhook()
   reset_menu_button()
