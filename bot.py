@@ -5,9 +5,10 @@ import random
 import re
 import threading
 import time
-from datetime import datetime
 import uuid
+from datetime import datetime
 from zoneinfo import ZoneInfo
+
 import requests
 import telebot
 
@@ -105,6 +106,7 @@ DEFAULT_BEADS = [
         "name": "Самурайский шлем",
         "photo": None,
         "extra_price": 0,
+        "shop_price": None,
         "material": None,
         "color": None,
         "color_variants": [],
@@ -116,6 +118,7 @@ DEFAULT_BEADS = [
         "name": "Маска Они",
         "photo": None,
         "extra_price": 0,
+        "shop_price": None,
         "material": None,
         "color": None,
         "color_variants": [],
@@ -127,6 +130,7 @@ DEFAULT_BEADS = [
         "name": "Череп",
         "photo": None,
         "extra_price": 0,
+        "shop_price": None,
         "material": None,
         "color": None,
         "color_variants": [],
@@ -138,6 +142,7 @@ DEFAULT_BEADS = [
         "name": "Лев / Тигр",
         "photo": None,
         "extra_price": 0,
+        "shop_price": None,
         "material": None,
         "color": None,
         "color_variants": [],
@@ -149,6 +154,7 @@ DEFAULT_BEADS = [
         "name": "Руна",
         "photo": None,
         "extra_price": 0,
+        "shop_price": None,
         "material": None,
         "color": None,
         "color_variants": [],
@@ -160,6 +166,7 @@ DEFAULT_BEADS = [
         "name": "Несколько бусин",
         "photo": None,
         "extra_price": 0,
+        "shop_price": None,
         "material": None,
         "color": None,
         "color_variants": [],
@@ -171,6 +178,7 @@ DEFAULT_BEADS = [
         "name": "Без бусин",
         "photo": None,
         "extra_price": 0,
+        "shop_price": None,
         "material": None,
         "color": None,
         "color_variants": [],
@@ -333,11 +341,14 @@ def _normalize_cm_entry(kind, entry):
       else str(entry.get("color")).strip()
   )
   variants = _parse_variants_raw(entry.get("color_variants"))
+  raw_shop_price = entry.get("shop_price")
+  shop_price = int(raw_shop_price) if raw_shop_price is not None and str(raw_shop_price).strip() != "" else None
   return {
       "id": entry.get("id") or f"{kind}_{uuid.uuid4().hex[:8]}",
       "name": entry.get("name"),
       "photo": entry.get("photo"),
       "extra_price": int(entry.get("extra_price") or 0),
+      "shop_price": shop_price,
       "material": mat,
       "color": col,
       "color_variants": variants,
@@ -844,12 +855,53 @@ def get_reply_markup(user_id):
   )
   markup.add(telebot.types.KeyboardButton("🕷 Запустить Храм Паука"))
   if user_id == ADMIN_ID:
-    markup.add(telebot.types.KeyboardButton("➕ Добавить товар"))
+    markup.add(
+        telebot.types.KeyboardButton("➕ Добавить товар"),
+        telebot.types.KeyboardButton("✏️ Редактировать товар"),
+    )
     markup.add(telebot.types.KeyboardButton("🧩 Материалы и бусины"))
     markup.add(telebot.types.KeyboardButton("📢 В канал"))
     markup.add(telebot.types.KeyboardButton("⏰ Автопосты"))
     markup.add(telebot.types.KeyboardButton("👥 Пользователи"))
   return markup
+
+
+@bot.message_handler(
+    func=lambda msg: msg.text == "✏️ Редактировать товар"
+    and msg.from_user.id == ADMIN_ID
+)
+def handle_admin_edit_picker(message):
+  chat_id = message.chat.id
+  clear_user_states(chat_id)
+  products = load_products()
+  if not products:
+    bot.send_message(chat_id, "В каталоге пока нет товаров.")
+    return
+
+  ordered_ids = list(products.keys())[:30]
+  markup = telebot.types.InlineKeyboardMarkup(row_width=1)
+  for p_id in ordered_ids:
+    item = products[p_id]
+    title = str(item.get("name") or f"#{p_id}")
+    cat_name = CATEGORIES.get(item.get("category"), item.get("category") or "")
+    price = item.get("price")
+    price_part = f" — {price} ₽" if price is not None else ""
+    cat_part = f" [{cat_name}]" if cat_name else ""
+    markup.add(
+        telebot.types.InlineKeyboardButton(
+            f"✏️ {title}{price_part}{cat_part}"[:64],
+            callback_data=f"edit_item_{p_id}",
+        )
+    )
+  markup.add(
+      telebot.types.InlineKeyboardButton("❌ Отмена", callback_data="main_menu")
+  )
+  bot.send_message(
+      chat_id,
+      "✏️ <b>Выбери товар или бусину для редактирования:</b>",
+      parse_mode="HTML",
+      reply_markup=markup,
+  )
 
 
 def send_order_to_admin(order_id, chat_id, user_info, cart, total):
@@ -968,6 +1020,8 @@ def _render_cm_kind_list(chat_id, message_id, kind, notice=None):
       has_photo = "🖼" if it.get("photo") else "—"
       extra = it.get("extra_price") or 0
       extra_txt = f" (+{extra} ₽)" if extra > 0 else ""
+      shop_p = it.get("shop_price")
+      shop_txt = f" [витрина: {shop_p} ₽]" if shop_p is not None else ""
       meta_parts = []
       if not is_empty_criterion(it.get("material")):
         meta_parts.append(str(it.get("material")).strip())
@@ -985,7 +1039,7 @@ def _render_cm_kind_list(chat_id, message_id, kind, notice=None):
       meta_txt = f" [{', '.join(meta_parts)}]" if meta_parts else ""
       lines.append(
           f"{idx}. {has_photo}"
-          f" <b>{escape_html(it.get('name'))}</b>{extra_txt}{escape_html(meta_txt)}"
+          f" <b>{escape_html(it.get('name'))}</b>{extra_txt}{escape_html(shop_txt)}{escape_html(meta_txt)}"
       )
 
   markup = telebot.types.InlineKeyboardMarkup(row_width=2)
@@ -1065,6 +1119,8 @@ def _render_cm_edit_menu(chat_id, message_id, kind, idx, notice=None):
       escape_html(", ".join(variants)) if variants else "<i>без кнопок</i>"
   )
   extra_val = int(it.get("extra_price") or 0)
+  shop_val = it.get("shop_price")
+  shop_txt = f"<b>{shop_val} ₽</b>" if shop_val is not None else "<i>не задана</i>"
 
   lines = [f"✏️ <b>Редактирование:</b> {escape_html(it.get('name'))}\n"]
   if notice:
@@ -1074,6 +1130,7 @@ def _render_cm_edit_menu(chat_id, message_id, kind, idx, notice=None):
   lines.append(f"• 🎛 Кнопки цветов: {vars_txt}")
   if kind == "bead":
     lines.append(f"• 💵 Доплата в кастоме: <b>{extra_val} ₽</b>")
+    lines.append(f"• 🛍 Цена в «Бусины, фигурки»: {shop_txt}")
   lines.append(f"• 🖼 Фото: {'есть' if it.get('photo') else 'нет'}")
 
   markup = telebot.types.InlineKeyboardMarkup(row_width=2)
@@ -1099,8 +1156,13 @@ def _render_cm_edit_menu(chat_id, message_id, kind, idx, notice=None):
             "💵 Доплата (₽)", callback_data=f"cme_f_extra_{kind}_{idx}"
         ),
         telebot.types.InlineKeyboardButton(
-            "🖼 Фото", callback_data=f"cme_f_photo_{kind}_{idx}"
+            "🛍 Цена витрины", callback_data=f"cme_f_shopprice_{kind}_{idx}"
         ),
+    )
+    markup.add(
+        telebot.types.InlineKeyboardButton(
+            "🖼 Фото", callback_data=f"cme_f_photo_{kind}_{idx}"
+        )
     )
   else:
     markup.add(
@@ -1146,6 +1208,7 @@ def on_cme_clear_field(call):
       "color": {"color": None},
       "variants": {"color_variants": []},
       "extra": {"extra_price": 0},
+      "shopprice": {"shop_price": None},
       "photo": {"photo": None},
   }
   if field not in clear_map:
@@ -1199,6 +1262,10 @@ def on_cme_choose_field(call):
           "💵 Введи <b>доплату в кастоме</b> (число, например <code>0</code>"
           " или <code>250</code>):"
       ),
+      "shopprice": (
+          "🛍 Введи <b>цену бусины для раздела «Бусины, фигурки»</b>"
+          " (число, например <code>450</code>):"
+      ),
       "photo": "📸 Пришли <b>новое фото</b> или убери текущее:",
   }
   markup = None
@@ -1207,7 +1274,10 @@ def on_cme_choose_field(call):
         f"cme_clr_{field}_{kind}_{idx}", "🗑 Без описания / убрать"
     )
   send_or_edit_admin_prompt(
-      chat_id, call.message.message_id, prompts.get(field, "Введи значение:"), markup
+      chat_id,
+      call.message.message_id,
+      prompts.get(field, "Введи значение:"),
+      markup,
   )
 
 
@@ -1229,6 +1299,7 @@ def on_cm_add(call):
           "color": None,
           "color_variants": [],
           "extra_price": 0,
+          "shop_price": None,
           "for_bracelet": True,
           "for_lanyard": True,
           "photo": None,
@@ -1435,6 +1506,7 @@ def _finalize_cm_entry(chat_id, add_to_shop=False, shop_price=0, message_id=None
     return
   kind = st["cm_kind"]
   d = st["data"]
+  effective_shop_price = int(shop_price) if add_to_shop else d.get("shop_price")
   entry = _normalize_cm_entry(
       kind,
       {
@@ -1442,6 +1514,7 @@ def _finalize_cm_entry(chat_id, add_to_shop=False, shop_price=0, message_id=None
           "name": d["name"],
           "photo": d.get("photo"),
           "extra_price": int(d.get("extra_price") or 0),
+          "shop_price": effective_shop_price,
           "material": d.get("material"),
           "color": d.get("color"),
           "color_variants": d.get("color_variants") or [],
@@ -1535,7 +1608,9 @@ def handle_cm_steps_text_or_photo(message):
       elif message.text and is_empty_criterion(message.text):
         update_custom_catalog_entry(kind, idx, {"photo": None})
       else:
-        bot.send_message(chat_id, "❌ Пришли фото или нажми «Без описания / убрать».")
+        bot.send_message(
+            chat_id, "❌ Пришли фото или нажми «Без описания / убрать»."
+        )
         return
     else:
       raw = (message.text or "").strip()
@@ -1563,7 +1638,25 @@ def handle_cm_steps_text_or_photo(message):
             val = max(0, int(raw.replace("₽", "").replace(" ", "")))
             update_custom_catalog_entry(kind, idx, {"extra_price": val})
           except ValueError:
-            bot.send_message(chat_id, "❌ Введи число (например <code>0</code> или <code>250</code>).", parse_mode="HTML")
+            bot.send_message(
+                chat_id,
+                "❌ Введи число (например <code>0</code> или <code>250</code>).",
+                parse_mode="HTML",
+            )
+            return
+      elif field == "shopprice":
+        if is_empty_criterion(raw):
+          update_custom_catalog_entry(kind, idx, {"shop_price": None})
+        else:
+          try:
+            val = max(0, int(raw.replace("₽", "").replace(" ", "")))
+            update_custom_catalog_entry(kind, idx, {"shop_price": val})
+          except ValueError:
+            bot.send_message(
+                chat_id,
+                "❌ Введи число (например <code>450</code>).",
+                parse_mode="HTML",
+            )
             return
     admin_states.pop(chat_id, None)
     _render_cm_edit_menu(chat_id, st.get("msg_id"), kind, idx, notice="Сохранено")
@@ -3506,6 +3599,7 @@ def _finalize_new_product(chat_id):
                     "name": state["name"],
                     "photo": state.get("photo"),
                     "extra_price": 0,
+                    "shop_price": price_val,
                     "material": state.get("material"),
                     "color": state.get("color"),
                     "color_variants": [],
