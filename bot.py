@@ -541,7 +541,10 @@ def add_bead_to_main_beads_category(
     res = requests.post(url, headers=HEADERS, json=payload, timeout=6)
     if res.status_code in [200, 201]:
       if variants:
-        set_item_color_variants(generated_id, variants)
+        try:
+          set_item_color_variants(generated_id, variants)
+        except Exception:
+          pass
       return True, generated_id
     return False, f"HTTP {res.status_code}: {res.text[:200]}"
   except Exception as e:
@@ -1188,6 +1191,8 @@ def _start_cm_add_flow(chat_id, kind, message_id=None):
           "color": None,
           "color_variants": [],
           "extra_price": 0,
+          "shop_price": None,
+          "add_to_shop": False,
           "for_bracelet": True,
           "for_lanyard": True,
           "photo": None,
@@ -1345,11 +1350,16 @@ def on_cm_skip(call):
     _prompt_cm_extra_price(chat_id)
   elif what == "extra" and st.get("step") == "cm_extra_price":
     st["data"]["extra_price"] = 0
-    _prompt_cm_scope(chat_id)
+    _ask_cm_add_to_beads_category(chat_id, call.message.message_id)
   elif what == "scope" and st.get("step") == "cm_scope":
     st["data"]["for_bracelet"] = True
     st["data"]["for_lanyard"] = True
-    _ask_cm_add_to_beads_category(chat_id, call.message.message_id)
+    _finalize_cm_entry(
+        chat_id,
+        add_to_shop=bool(st["data"].get("add_to_shop")),
+        shop_price=st["data"].get("shop_price"),
+        message_id=call.message.message_id,
+    )
 
 
 @bot.callback_query_handler(
@@ -1364,7 +1374,12 @@ def on_cm_scope_both(call):
     return
   st["data"]["for_bracelet"] = True
   st["data"]["for_lanyard"] = True
-  _ask_cm_add_to_beads_category(chat_id, call.message.message_id)
+  _finalize_cm_entry(
+      chat_id,
+      add_to_shop=bool(st["data"].get("add_to_shop")),
+      shop_price=st["data"].get("shop_price"),
+      message_id=call.message.message_id,
+  )
 
 
 @bot.callback_query_handler(
@@ -1379,7 +1394,12 @@ def on_cm_scope_bracelet(call):
     return
   st["data"]["for_bracelet"] = True
   st["data"]["for_lanyard"] = False
-  _ask_cm_add_to_beads_category(chat_id, call.message.message_id)
+  _finalize_cm_entry(
+      chat_id,
+      add_to_shop=bool(st["data"].get("add_to_shop")),
+      shop_price=st["data"].get("shop_price"),
+      message_id=call.message.message_id,
+  )
 
 
 @bot.callback_query_handler(
@@ -1394,7 +1414,12 @@ def on_cm_scope_lanyard(call):
     return
   st["data"]["for_bracelet"] = False
   st["data"]["for_lanyard"] = True
-  _ask_cm_add_to_beads_category(chat_id, call.message.message_id)
+  _finalize_cm_entry(
+      chat_id,
+      add_to_shop=bool(st["data"].get("add_to_shop")),
+      shop_price=st["data"].get("shop_price"),
+      message_id=call.message.message_id,
+  )
 
 
 def _ask_cm_add_to_beads_category(chat_id, message_id=None):
@@ -1420,79 +1445,6 @@ def _ask_cm_add_to_beads_category(chat_id, message_id=None):
       parse_mode="HTML",
       reply_markup=markup,
   )
-
-
-def _complete_cm_shop_price(chat_id, price_val, st=None):
-  lock_key = (chat_id, "cm_finalize")
-  if lock_key in _cm_saving_locks:
-    return
-  _cm_saving_locks.add(lock_key)
-
-  try:
-    cur_st = st if st is not None else admin_states.pop(chat_id, None)
-    if not cur_st:
-      bot.send_message(chat_id, "⚠️ Состояние уже завершено.")
-      return
-
-    kind = cur_st.get("cm_kind") or "bead"
-    d = cur_st.get("data") or {}
-    entry_name = d.get("name") or "Без названия"
-
-    entry = {
-        "id": f"{kind}_{uuid.uuid4().hex[:8]}",
-        "name": entry_name,
-        "photo": d.get("photo"),
-        "extra_price": int(d.get("extra_price") or 0),
-        "shop_price": price_val,
-        "material": d.get("material"),
-        "color": d.get("color"),
-        "color_variants": d.get("color_variants") or [],
-        "for_bracelet": bool(d.get("for_bracelet", True)),
-        "for_lanyard": bool(d.get("for_lanyard", True)),
-    }
-    save_custom_catalog_entry(kind, entry)
-
-    ok, err_or_id = add_bead_to_main_beads_category(
-        name=entry_name,
-        photo_id=d.get("photo"),
-        price=price_val,
-        material=d.get("material"),
-        color=d.get("color"),
-        color_variants=d.get("color_variants"),
-    )
-
-    if ok:
-      price_lbl = f" — {price_val} ₽" if price_val is not None else ""
-      msg = (
-          "✅ Бусина <b>"
-          f"{escape_html(entry_name)}</b> сохранена в кастом и добавлена в"
-          f" категорию <b>«Бусины, фигурки»</b>{escape_html(price_lbl)}."
-      )
-    else:
-      msg = (
-          f"⚠️ Бусина <b>{escape_html(entry_name)}</b> сохранена в кастом,"
-          " но при добавлении в «Бусины, фигурки» возникла ошибка:"
-          f" <code>{escape_html(err_or_id)}</code>"
-      )
-
-    bot.send_message(
-        chat_id,
-        msg,
-        parse_mode="HTML",
-        reply_markup=get_reply_markup(chat_id),
-    )
-  except Exception as e:
-    print(f"Ошибка в _complete_cm_shop_price: {e}")
-    try:
-      bot.send_message(
-          chat_id,
-          f"❌ Ошибка при сохранении бусины: <code>{escape_html(e)}</code>",
-          parse_mode="HTML",
-      )
-    except Exception:
-      pass
-  finally:
-    _cm_saving_locks.discard(lock_key)
 
 
 def _finalize_cm_entry(chat_id, add_to_shop=False, shop_price=0, message_id=None):
@@ -1565,9 +1517,17 @@ def _finalize_cm_entry(chat_id, add_to_shop=False, shop_price=0, message_id=None
 )
 def on_cm_shop_bead_no(call):
   bot.answer_callback_query(call.id)
-  _finalize_cm_entry(
-      call.message.chat.id, add_to_shop=False, message_id=call.message.message_id
-  )
+  chat_id = call.message.chat.id
+  st = admin_states.get(chat_id)
+  if not st:
+    bot.send_message(
+        chat_id,
+        "⚠️ Сессия добавления устарела. Нажми «🧩 Материалы и бусины».",
+    )
+    return
+  st["data"]["add_to_shop"] = False
+  st["data"]["shop_price"] = None
+  _prompt_cm_scope(chat_id)
 
 
 @bot.callback_query_handler(
@@ -1584,6 +1544,7 @@ def on_cm_shop_bead_yes(call):
         "⚠️ Сессия добавления устарела. Нажми «🧩 Материалы и бусины».",
     )
     return
+  st["data"]["add_to_shop"] = True
   st["step"] = "cm_shop_price"
   bot.send_message(
       chat_id,
@@ -1601,8 +1562,16 @@ def on_cm_shop_bead_yes(call):
 def on_cm_skip_shopprice(call):
   bot.answer_callback_query(call.id, "Пропущено")
   chat_id = call.message.chat.id
-  st = admin_states.pop(chat_id, None)
-  _complete_cm_shop_price(chat_id, None, st=st)
+  st = admin_states.get(chat_id)
+  if not st:
+    bot.send_message(
+        chat_id,
+        "⚠️ Сессия добавления устарела. Нажми «🧩 Материалы и бусины».",
+    )
+    return
+  st["data"]["add_to_shop"] = True
+  st["data"]["shop_price"] = None
+  _prompt_cm_scope(chat_id)
 
 
 @bot.message_handler(
@@ -1612,6 +1581,9 @@ def on_cm_skip_shopprice(call):
 )
 def handle_cm_shop_price_input(message):
   chat_id = message.chat.id
+  st = admin_states.get(chat_id)
+  if not st:
+    return
   raw = (message.text or "").strip().replace("₽", "").replace(" ", "")
   if raw.lower() in ("/cancel", "отмена"):
     clear_user_states(chat_id)
@@ -1635,8 +1607,9 @@ def handle_cm_shop_price_input(message):
       )
       return
 
-  st = admin_states.pop(chat_id, None)
-  _complete_cm_shop_price(chat_id, price_val, st=st)
+  st["data"]["add_to_shop"] = True
+  st["data"]["shop_price"] = price_val
+  _prompt_cm_scope(chat_id)
 
 
 @bot.message_handler(
@@ -1750,7 +1723,7 @@ def handle_cm_steps_text_or_photo(message):
     raw = (message.text or "").strip().replace("₽", "").replace(" ", "")
     if is_empty_criterion(raw):
       st["data"]["extra_price"] = 0
-      _prompt_cm_scope(chat_id)
+      _ask_cm_add_to_beads_category(chat_id)
       return
     try:
       st["data"]["extra_price"] = max(0, int(raw))
@@ -1763,7 +1736,7 @@ def handle_cm_steps_text_or_photo(message):
           reply_markup=_skip_markup("cm_skip_extra"),
       )
       return
-    _prompt_cm_scope(chat_id)
+    _ask_cm_add_to_beads_category(chat_id)
 
 
 def _send_or_edit_custom(chat_id, message_id, text, reply_markup=None):
