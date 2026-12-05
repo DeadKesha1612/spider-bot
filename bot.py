@@ -50,6 +50,7 @@ admin_states = {}
 channel_publish_states = {}
 custom_builder_states = {}
 schedule_states = {}
+_cm_saving_locks = set()
 _fallback_schedules = [
     {"id": "default_1700", "time_str": "17:00", "enabled": True}
 ]
@@ -323,7 +324,7 @@ def set_item_color_variants(item_id, variants_list):
         url,
         headers=HEADERS,
         json={"color_variants": cleaned},
-        timeout=10,
+        timeout=5,
     )
   except Exception:
     pass
@@ -408,11 +409,13 @@ def _save_local_custom_catalog(data):
     print(f"Ошибка записи локального справочника кастомов: {e}")
 
 
-def load_custom_catalog():
+def load_custom_catalog(sync_remote=False):
   data = _load_local_custom_catalog()
+  if not sync_remote:
+    return data
   try:
     url = f"{SUPABASE_URL}/rest/v1/custom_catalog?select=*"
-    resp = requests.get(url, headers=HEADERS, timeout=10)
+    resp = requests.get(url, headers=HEADERS, timeout=5)
     if resp.status_code == 200:
       rows = resp.json()
       if isinstance(rows, list) and rows:
@@ -441,7 +444,7 @@ def load_custom_catalog():
 
 
 def save_custom_catalog_entry(kind, entry):
-  data = load_custom_catalog()
+  data = load_custom_catalog(sync_remote=False)
   bucket_map = {"color": "colors", "weave": "weaves", "bead": "beads"}
   bucket = bucket_map.get(kind)
   if not bucket:
@@ -461,13 +464,13 @@ def save_custom_catalog_entry(kind, entry):
         "for_bracelet": bool(norm.get("for_bracelet", True)),
         "for_lanyard": bool(norm.get("for_lanyard", True)),
     }
-    requests.post(url, headers=HEADERS, json=payload, timeout=10)
+    requests.post(url, headers=HEADERS, json=payload, timeout=5)
   except Exception:
     pass
 
 
 def update_custom_catalog_entry(kind, index, updates):
-  data = load_custom_catalog()
+  data = load_custom_catalog(sync_remote=False)
   bucket_map = {"color": "colors", "weave": "weaves", "bead": "beads"}
   bucket = bucket_map.get(kind)
   if not bucket or index < 0 or index >= len(data[bucket]):
@@ -488,14 +491,14 @@ def update_custom_catalog_entry(kind, index, updates):
           "for_bracelet": bool(norm.get("for_bracelet", True)),
           "for_lanyard": bool(norm.get("for_lanyard", True)),
       }
-      requests.patch(url, headers=HEADERS, json=payload, timeout=10)
+      requests.patch(url, headers=HEADERS, json=payload, timeout=5)
     except Exception:
       pass
   return norm
 
 
 def delete_custom_catalog_entry(kind, index):
-  data = load_custom_catalog()
+  data = load_custom_catalog(sync_remote=False)
   bucket_map = {"color": "colors", "weave": "weaves", "bead": "beads"}
   bucket = bucket_map.get(kind)
   if not bucket or index < 0 or index >= len(data[bucket]):
@@ -505,7 +508,7 @@ def delete_custom_catalog_entry(kind, index):
   if removed.get("id"):
     try:
       url = f"{SUPABASE_URL}/rest/v1/custom_catalog?id=eq.{removed['id']}"
-      requests.delete(url, headers=HEADERS, timeout=10)
+      requests.delete(url, headers=HEADERS, timeout=5)
     except Exception:
       pass
   return True
@@ -535,12 +538,12 @@ def add_bead_to_main_beads_category(
   }
   try:
     url = f"{SUPABASE_URL}/rest/v1/products"
-    res = requests.post(url, headers=HEADERS, json=payload, timeout=10)
+    res = requests.post(url, headers=HEADERS, json=payload, timeout=6)
     if res.status_code in [200, 201]:
       if variants:
         set_item_color_variants(generated_id, variants)
       return True, generated_id
-    return False, res.text
+    return False, f"HTTP {res.status_code}: {res.text[:200]}"
   except Exception as e:
     return False, str(e)
 
@@ -595,7 +598,7 @@ def load_products():
   local_variants = _load_local_variants()
   try:
     url = f"{SUPABASE_URL}/rest/v1/products?select=*"
-    response = requests.get(url, headers=HEADERS, timeout=10)
+    response = requests.get(url, headers=HEADERS, timeout=8)
     if response.status_code == 200:
       rows = response.json()
       products_dict = {}
@@ -658,7 +661,7 @@ def upsert_user_to_db(user_obj, chat_id):
 
   try:
     check_url = f"{SUPABASE_URL}/rest/v1/users?chat_id=eq.{chat_id}"
-    check_res = requests.get(check_url, headers=HEADERS, timeout=10)
+    check_res = requests.get(check_url, headers=HEADERS, timeout=8)
     is_new = check_res.status_code == 200 and not check_res.json()
 
     payload = {
@@ -674,7 +677,7 @@ def upsert_user_to_db(user_obj, chat_id):
           f"{SUPABASE_URL}/rest/v1/users",
           headers=HEADERS,
           json=payload,
-          timeout=10,
+          timeout=8,
       )
       if int(user_id) != ADMIN_ID:
         who = format_customer_html(user_obj, chat_id)
@@ -687,7 +690,7 @@ def upsert_user_to_db(user_obj, chat_id):
         except Exception as e:
           print(f"Ошибка уведомления о новом пользователе: {e}")
     else:
-      requests.patch(check_url, headers=HEADERS, json=payload, timeout=10)
+      requests.patch(check_url, headers=HEADERS, json=payload, timeout=8)
   except Exception as e:
     print(f"Ошибка сохранения пользователя: {e}")
 
@@ -695,7 +698,7 @@ def upsert_user_to_db(user_obj, chat_id):
 def get_all_users():
   try:
     url = f"{SUPABASE_URL}/rest/v1/users?select=*"
-    response = requests.get(url, headers=HEADERS, timeout=10)
+    response = requests.get(url, headers=HEADERS, timeout=8)
     if response.status_code == 200:
       return response.json()
   except Exception as e:
@@ -706,7 +709,7 @@ def get_all_users():
 def get_next_order_number():
   try:
     url = f"{SUPABASE_URL}/rest/v1/orders?select=order_id"
-    response = requests.get(url, headers=HEADERS, timeout=10)
+    response = requests.get(url, headers=HEADERS, timeout=8)
     if response.status_code == 200:
       rows = response.json()
       if rows and isinstance(rows, list) and len(rows) > 0:
@@ -736,7 +739,7 @@ def save_order_to_db(order_id, client_id, cart_items, total_price):
         "total": total_price,
         "status": "new",
     }
-    requests.post(url, headers=HEADERS, json=payload, timeout=10)
+    requests.post(url, headers=HEADERS, json=payload, timeout=8)
   except Exception as e:
     print(f"Ошибка сохранения заказа в БД: {e}")
 
@@ -745,7 +748,7 @@ def update_order_status_in_db(order_id, new_status):
   try:
     url = f"{SUPABASE_URL}/rest/v1/orders?order_id=eq.{order_id}"
     payload = {"status": new_status}
-    requests.patch(url, headers=HEADERS, json=payload, timeout=10)
+    requests.patch(url, headers=HEADERS, json=payload, timeout=8)
   except Exception as e:
     print(f"Ошибка обновления статуса заказа в БД: {e}")
 
@@ -768,7 +771,7 @@ def load_autopost_schedules():
   global _fallback_schedules
   try:
     url = f"{SUPABASE_URL}/rest/v1/autopost_schedules?select=*"
-    resp = requests.get(url, headers=HEADERS, timeout=10)
+    resp = requests.get(url, headers=HEADERS, timeout=8)
     if resp.status_code == 200:
       rows = resp.json()
       normalized = []
@@ -805,7 +808,7 @@ def add_autopost_schedule(time_str):
   payload = {"id": new_id, "time_str": norm, "enabled": True}
   try:
     url = f"{SUPABASE_URL}/rest/v1/autopost_schedules"
-    resp = requests.post(url, headers=HEADERS, json=payload, timeout=10)
+    resp = requests.post(url, headers=HEADERS, json=payload, timeout=8)
     if resp.status_code in [200, 201]:
       return True, f"Добавил автопост на {norm}."
   except Exception as e:
@@ -824,7 +827,7 @@ def toggle_autopost_schedule(sched_id):
   try:
     url = f"{SUPABASE_URL}/rest/v1/autopost_schedules?id=eq.{sched_id}"
     resp = requests.patch(
-        url, headers=HEADERS, json={"enabled": new_state}, timeout=10
+        url, headers=HEADERS, json={"enabled": new_state}, timeout=8
     )
     if resp.status_code in [200, 204]:
       return True
@@ -842,7 +845,7 @@ def delete_autopost_schedule(sched_id):
   global _fallback_schedules
   try:
     url = f"{SUPABASE_URL}/rest/v1/autopost_schedules?id=eq.{sched_id}"
-    resp = requests.delete(url, headers=HEADERS, timeout=10)
+    resp = requests.delete(url, headers=HEADERS, timeout=8)
     if resp.status_code in [200, 204]:
       _fallback_schedules = [
           s for s in _fallback_schedules if s["id"] != sched_id
@@ -959,7 +962,7 @@ def send_order_to_admin(order_id, chat_id, user_info, cart, total):
 
 
 def build_catalog_manager_menu(notice=None):
-  cat = load_custom_catalog()
+  cat = load_custom_catalog(sync_remote=False)
   lines = ["🧩 <b>Материалы и бусины для кастомов</b>\n"]
   if notice:
     lines.append(f"<i>{escape_html(notice)}</i>\n")
@@ -1020,7 +1023,7 @@ def on_cm_back(call):
 
 
 def _render_cm_kind_list(chat_id, message_id, kind, notice=None):
-  cat = load_custom_catalog()
+  cat = load_custom_catalog(sync_remote=False)
   titles = {
       "color": "🎨 Цвета паракорда",
       "weave": "🕸 Плетения",
@@ -1123,7 +1126,7 @@ def on_cm_bead_to_shop_prompt(call):
   if not idx_str.isdigit():
     return
   idx = int(idx_str)
-  cat = load_custom_catalog()
+  cat = load_custom_catalog(sync_remote=False)
   beads = cat["beads"]
   if idx < 0 or idx >= len(beads):
     bot.send_message(call.message.chat.id, "❌ Бусина не найдена.")
@@ -1306,6 +1309,7 @@ def _prompt_cm_scope(chat_id):
 @bot.callback_query_handler(
     func=lambda call: call.data.startswith("cm_skip_")
     and not call.data.startswith("cm_skip_existing_shop_")
+    and not call.data.startswith("cm_skip_shopprice")
     and call.from_user.id == ADMIN_ID
 )
 def on_cm_skip(call):
@@ -1408,59 +1412,151 @@ def _ask_cm_add_to_beads_category(chat_id, message_id=None):
           "🧩 Оставить только в кастоме", callback_data="cm_shop_bead_no"
       ),
   )
-  send_or_edit_admin_prompt(
+  bot.send_message(
       chat_id,
-      message_id,
       "Бусина сохранится в разделе <b>«Материалы и бусины»</b> (только для"
       " кастома).\n\nДобавить её также в категорию <b>«Бусины,"
       " фигурки»</b>?",
-      markup,
+      parse_mode="HTML",
+      reply_markup=markup,
   )
 
 
-def _finalize_cm_entry(chat_id, add_to_shop=False, shop_price=0, message_id=None):
-  st = admin_states.pop(chat_id, None)
-  if not st:
+def _complete_cm_shop_price(chat_id, price_val, st=None):
+  lock_key = (chat_id, "cm_finalize")
+  if lock_key in _cm_saving_locks:
     return
-  kind = st["cm_kind"]
-  d = st["data"]
-  entry = {
-      "id": f"{kind}_{uuid.uuid4().hex[:8]}",
-      "name": d["name"],
-      "photo": d.get("photo"),
-      "extra_price": int(d.get("extra_price") or 0),
-      "material": d.get("material"),
-      "color": d.get("color"),
-      "color_variants": d.get("color_variants") or [],
-      "for_bracelet": bool(d.get("for_bracelet", True)),
-      "for_lanyard": bool(d.get("for_lanyard", True)),
-  }
-  save_custom_catalog_entry(kind, entry)
+  _cm_saving_locks.add(lock_key)
 
-  extra_msg = ""
-  if kind == "bead" and add_to_shop:
+  try:
+    cur_st = st if st is not None else admin_states.pop(chat_id, None)
+    if not cur_st:
+      bot.send_message(chat_id, "⚠️ Состояние уже завершено.")
+      return
+
+    kind = cur_st.get("cm_kind") or "bead"
+    d = cur_st.get("data") or {}
+    entry_name = d.get("name") or "Без названия"
+
+    entry = {
+        "id": f"{kind}_{uuid.uuid4().hex[:8]}",
+        "name": entry_name,
+        "photo": d.get("photo"),
+        "extra_price": int(d.get("extra_price") or 0),
+        "shop_price": price_val,
+        "material": d.get("material"),
+        "color": d.get("color"),
+        "color_variants": d.get("color_variants") or [],
+        "for_bracelet": bool(d.get("for_bracelet", True)),
+        "for_lanyard": bool(d.get("for_lanyard", True)),
+    }
+    save_custom_catalog_entry(kind, entry)
+
     ok, err_or_id = add_bead_to_main_beads_category(
-        name=d["name"],
+        name=entry_name,
         photo_id=d.get("photo"),
-        price=shop_price,
+        price=price_val,
         material=d.get("material"),
         color=d.get("color"),
         color_variants=d.get("color_variants"),
     )
-    if ok:
-      price_lbl = f" ({shop_price} ₽)" if shop_price is not None else ""
-      extra_msg = f" + добавлена в «Бусины, фигурки»{price_lbl}"
-    else:
-      extra_msg = f" (ошибка добавления в каталог: {err_or_id})"
 
-  text, markup = build_catalog_manager_menu(
-      notice=f"Сохранено в кастом: {d['name']}{extra_msg}"
-  )
-  target_mid = message_id or st.get("msg_id")
-  if target_mid:
-    send_or_edit_admin_prompt(chat_id, target_mid, text, markup)
-  else:
+    if ok:
+      price_lbl = f" — {price_val} ₽" if price_val is not None else ""
+      msg = (
+          "✅ Бусина <b>"
+          f"{escape_html(entry_name)}</b> сохранена в кастом и добавлена в"
+          f" категорию <b>«Бусины, фигурки»</b>{escape_html(price_lbl)}."
+      )
+    else:
+      msg = (
+          f"⚠️ Бусина <b>{escape_html(entry_name)}</b> сохранена в кастом,"
+          " но при добавлении в «Бусины, фигурки» возникла ошибка:"
+          f" <code>{escape_html(err_or_id)}</code>"
+      )
+
+    bot.send_message(
+        chat_id,
+        msg,
+        parse_mode="HTML",
+        reply_markup=get_reply_markup(chat_id),
+    )
+  except Exception as e:
+    print(f"Ошибка в _complete_cm_shop_price: {e}")
+    try:
+      bot.send_message(
+          chat_id,
+          f"❌ Ошибка при сохранении бусины: <code>{escape_html(e)}</code>",
+          parse_mode="HTML",
+      )
+    except Exception:
+      pass
+  finally:
+    _cm_saving_locks.discard(lock_key)
+
+
+def _finalize_cm_entry(chat_id, add_to_shop=False, shop_price=0, message_id=None):
+  lock_key = (chat_id, "cm_finalize")
+  if lock_key in _cm_saving_locks:
+    return
+  _cm_saving_locks.add(lock_key)
+
+  try:
+    st = admin_states.pop(chat_id, None)
+    if not st:
+      bot.send_message(chat_id, "⚠️ Состояние уже завершено.")
+      return
+
+    kind = st.get("cm_kind") or "bead"
+    d = st.get("data") or {}
+    entry_name = d.get("name") or "Без названия"
+
+    entry = {
+        "id": f"{kind}_{uuid.uuid4().hex[:8]}",
+        "name": entry_name,
+        "photo": d.get("photo"),
+        "extra_price": int(d.get("extra_price") or 0),
+        "shop_price": shop_price if add_to_shop else None,
+        "material": d.get("material"),
+        "color": d.get("color"),
+        "color_variants": d.get("color_variants") or [],
+        "for_bracelet": bool(d.get("for_bracelet", True)),
+        "for_lanyard": bool(d.get("for_lanyard", True)),
+    }
+    save_custom_catalog_entry(kind, entry)
+
+    extra_msg = ""
+    if kind == "bead" and add_to_shop:
+      ok, err_or_id = add_bead_to_main_beads_category(
+          name=entry_name,
+          photo_id=d.get("photo"),
+          price=shop_price,
+          material=d.get("material"),
+          color=d.get("color"),
+          color_variants=d.get("color_variants"),
+      )
+      if ok:
+        price_lbl = f" ({shop_price} ₽)" if shop_price is not None else ""
+        extra_msg = f" + добавлена в «Бусины, фигурки»{price_lbl}"
+      else:
+        extra_msg = f" (ошибка добавления в каталог: {err_or_id})"
+
+    text, markup = build_catalog_manager_menu(
+        notice=f"Сохранено в кастом: {entry_name}{extra_msg}"
+    )
     bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+  except Exception as e:
+    print(f"Ошибка в _finalize_cm_entry: {e}")
+    try:
+      bot.send_message(
+          chat_id,
+          f"❌ Ошибка при сохранении: <code>{escape_html(e)}</code>",
+          parse_mode="HTML",
+      )
+    except Exception:
+      pass
+  finally:
+    _cm_saving_locks.discard(lock_key)
 
 
 @bot.callback_query_handler(
@@ -1483,14 +1579,18 @@ def on_cm_shop_bead_yes(call):
   chat_id = call.message.chat.id
   st = admin_states.get(chat_id)
   if not st:
+    bot.send_message(
+        chat_id,
+        "⚠️ Сессия добавления устарела. Нажми «🧩 Материалы и бусины».",
+    )
     return
   st["step"] = "cm_shop_price"
-  send_or_edit_admin_prompt(
+  bot.send_message(
       chat_id,
-      call.message.message_id,
       "💵 Введи <b>цену бусины для категории «Бусины, фигурки»</b> (число,"
       " например: <code>450</code>) или нажми «⏭ Пропустить»:",
-      _skip_markup("cm_skip_shopprice"),
+      parse_mode="HTML",
+      reply_markup=_skip_markup("cm_skip_shopprice"),
   )
 
 
@@ -1500,18 +1600,50 @@ def on_cm_shop_bead_yes(call):
 )
 def on_cm_skip_shopprice(call):
   bot.answer_callback_query(call.id, "Пропущено")
-  _finalize_cm_entry(
-      call.message.chat.id,
-      add_to_shop=True,
-      shop_price=None,
-      message_id=call.message.message_id,
-  )
+  chat_id = call.message.chat.id
+  st = admin_states.pop(chat_id, None)
+  _complete_cm_shop_price(chat_id, None, st=st)
+
+
+@bot.message_handler(
+    func=lambda msg: msg.chat.id in admin_states
+    and admin_states[msg.chat.id].get("step") == "cm_shop_price"
+    and msg.from_user.id == ADMIN_ID,
+)
+def handle_cm_shop_price_input(message):
+  chat_id = message.chat.id
+  raw = (message.text or "").strip().replace("₽", "").replace(" ", "")
+  if raw.lower() in ("/cancel", "отмена"):
+    clear_user_states(chat_id)
+    bot.send_message(chat_id, "Действие отменено.")
+    return
+
+  if is_empty_criterion(raw):
+    price_val = None
+  else:
+    try:
+      price_val = int(raw)
+      if price_val < 0:
+        raise ValueError()
+    except ValueError:
+      bot.send_message(
+          chat_id,
+          "❌ Введи число (например <code>450</code>) или нажми"
+          " «⏭ Пропустить»:",
+          parse_mode="HTML",
+          reply_markup=_skip_markup("cm_skip_shopprice"),
+      )
+      return
+
+  st = admin_states.pop(chat_id, None)
+  _complete_cm_shop_price(chat_id, price_val, st=st)
 
 
 @bot.message_handler(
     content_types=["photo", "text"],
     func=lambda msg: msg.chat.id in admin_states
     and str(admin_states[msg.chat.id].get("step", "")).startswith("cm_")
+    and admin_states[msg.chat.id].get("step") != "cm_shop_price"
     and msg.from_user.id == ADMIN_ID,
 )
 def handle_cm_steps_text_or_photo(message):
@@ -1546,12 +1678,12 @@ def handle_cm_steps_text_or_photo(message):
             reply_markup=_skip_markup(f"cm_skip_existing_shop_{idx}"),
         )
         return
-    cat = load_custom_catalog()
+    cat = load_custom_catalog(sync_remote=False)
     beads = cat["beads"]
     admin_states.pop(chat_id, None)
     if 0 <= idx < len(beads):
       b = beads[idx]
-      ok, _ = add_bead_to_main_beads_category(
+      ok, err_txt = add_bead_to_main_beads_category(
           name=b.get("name"),
           photo_id=b.get("photo"),
           price=price_val,
@@ -1560,11 +1692,11 @@ def handle_cm_steps_text_or_photo(message):
           color_variants=b.get("color_variants"),
       )
       notice = (
-          f"Бусина «{b.get('name')}» добавлена в «Бусины, фигурки»"
+          f"✅ Бусина «{b.get('name')}» добавлена в «Бусины, фигурки»"
           if ok
-          else "Ошибка добавления в категорию «Бусины, фигурки»"
+          else f"❌ Ошибка добавления в категорию «Бусины, фигурки»: {err_txt}"
       )
-      bot.send_message(chat_id, f"✅ {notice}")
+      bot.send_message(chat_id, notice)
     return
 
   if step == "cm_name":
@@ -1632,26 +1764,6 @@ def handle_cm_steps_text_or_photo(message):
       )
       return
     _prompt_cm_scope(chat_id)
-
-  elif step == "cm_shop_price":
-    raw = (message.text or "").strip().replace("₽", "").replace(" ", "")
-    if is_empty_criterion(raw):
-      _finalize_cm_entry(chat_id, add_to_shop=True, shop_price=None)
-      return
-    try:
-      price = int(raw)
-      if price < 0:
-        raise ValueError()
-    except ValueError:
-      bot.send_message(
-          chat_id,
-          "❌ Введи число (например <code>450</code>) или нажми"
-          " «⏭ Пропустить»:",
-          parse_mode="HTML",
-          reply_markup=_skip_markup("cm_skip_shopprice"),
-      )
-      return
-    _finalize_cm_entry(chat_id, add_to_shop=True, shop_price=price)
 
 
 def _send_or_edit_custom(chat_id, message_id, text, reply_markup=None):
@@ -1727,7 +1839,7 @@ def _ask_color_step(chat_id, message_id=None):
   if not state:
     return
   state["step"] = "color"
-  cat = load_custom_catalog()
+  cat = load_custom_catalog(sync_remote=False)
   colors = cat["colors"]
 
   markup = telebot.types.InlineKeyboardMarkup(row_width=2)
@@ -1761,7 +1873,7 @@ def _ask_weave_step(chat_id, message_id=None):
   if not state:
     return
   state["step"] = "weave"
-  cat = load_custom_catalog()
+  cat = load_custom_catalog(sync_remote=False)
   weaves = cat["weaves"]
 
   markup = telebot.types.InlineKeyboardMarkup(row_width=1)
@@ -1791,7 +1903,7 @@ def _ask_weave_step(chat_id, message_id=None):
 
 
 def _get_filtered_beads(mode):
-  cat = load_custom_catalog()
+  cat = load_custom_catalog(sync_remote=False)
   is_bracelet = mode == "bracelet_paracord"
   filtered = []
   for idx, b in enumerate(cat["beads"]):
@@ -2184,7 +2296,7 @@ def on_cb_col(call):
   if not state:
     return
   idx_str = call.data.replace("cb_col_", "", 1)
-  colors = load_custom_catalog()["colors"]
+  colors = load_custom_catalog(sync_remote=False)["colors"]
   if idx_str.isdigit() and int(idx_str) < len(colors):
     chosen = colors[int(idx_str)]
     state["data"]["color"] = chosen.get("name")
@@ -2215,7 +2327,7 @@ def on_cb_wv(call):
   if not state:
     return
   idx_str = call.data.replace("cb_wv_", "", 1)
-  weaves = load_custom_catalog()["weaves"]
+  weaves = load_custom_catalog(sync_remote=False)["weaves"]
   if idx_str.isdigit() and int(idx_str) < len(weaves):
     chosen = weaves[int(idx_str)]
     state["data"]["weave"] = chosen.get("name")
@@ -2246,7 +2358,7 @@ def on_cb_bd(call):
   if not state:
     return
   idx_str = call.data.replace("cb_bd_", "", 1)
-  beads = load_custom_catalog()["beads"]
+  beads = load_custom_catalog(sync_remote=False)["beads"]
   if idx_str.isdigit() and int(idx_str) < len(beads):
     orig_idx = int(idx_str)
     chosen = beads[orig_idx]
@@ -2280,7 +2392,7 @@ def on_cb_bdv(call):
   if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
     return
   orig_idx, v_idx = int(parts[0]), int(parts[1])
-  beads = load_custom_catalog()["beads"]
+  beads = load_custom_catalog(sync_remote=False)["beads"]
   if orig_idx < len(beads):
     variants = _parse_variants_raw(beads[orig_idx].get("color_variants"))
     if v_idx < len(variants):
@@ -2706,7 +2818,7 @@ def build_category_restock_text(cat_key, cat_items):
 def get_posted_product_ids():
   try:
     url = f"{SUPABASE_URL}/rest/v1/channel_posted_products?select=product_id"
-    resp = requests.get(url, headers=HEADERS, timeout=10)
+    resp = requests.get(url, headers=HEADERS, timeout=8)
     if resp.status_code == 200:
       return {
           str(row.get("product_id"))
@@ -2724,7 +2836,7 @@ def mark_products_as_posted(product_ids):
   try:
     url = f"{SUPABASE_URL}/rest/v1/channel_posted_products"
     payload = [{"product_id": str(pid)} for pid in product_ids]
-    requests.post(url, headers=HEADERS, json=payload, timeout=10)
+    requests.post(url, headers=HEADERS, json=payload, timeout=8)
   except Exception as e:
     print(f"Ошибка записи истории постов канала: {e}")
 
@@ -3512,8 +3624,9 @@ def _finalize_new_product(chat_id):
     )
     bot.send_message(
         chat_id,
-        f"✅ Сохранено в <b>«Материалы и бусины»</b> (только кастом,"
-        f" в основных категориях не отображается): <b>{escape_html(state['name'])}</b>",
+        "✅ Сохранено в <b>«Материалы и бусины»</b> (только кастом, в"
+        " основных категориях не отображается):"
+        f" <b>{escape_html(state['name'])}</b>",
         parse_mode="HTML",
         reply_markup=markup,
     )
@@ -3547,10 +3660,10 @@ def _finalize_new_product(chat_id):
         "time": time_val,
         "photo": state.get("photo"),
     }
-    res = requests.post(url, headers=HEADERS, json=payload, timeout=10)
+    res = requests.post(url, headers=HEADERS, json=payload, timeout=8)
     if res.status_code in [200, 201]:
       if cat_key == "beads":
-        cat_data = load_custom_catalog()
+        cat_data = load_custom_catalog(sync_remote=False)
         cat_data["beads"].append(
             _normalize_cm_entry(
                 "bead",
@@ -3602,7 +3715,7 @@ def _finalize_new_product(chat_id):
 )
 def on_add_cm_bead_to_shop(call):
   bot.answer_callback_query(call.id)
-  cat = load_custom_catalog()
+  cat = load_custom_catalog(sync_remote=False)
   beads = cat["beads"]
   if not beads:
     return
@@ -4174,7 +4287,7 @@ def admin_delete_item(call):
   deleted_cat = (products_before.get(item_id) or {}).get("category")
   try:
     url = f"{SUPABASE_URL}/rest/v1/products?id=eq.{item_id}"
-    res = requests.delete(url, headers=HEADERS, timeout=10)
+    res = requests.delete(url, headers=HEADERS, timeout=8)
     if res.status_code in [200, 204]:
       local_map = _load_local_variants()
       if item_id in local_map:
@@ -4302,7 +4415,7 @@ def _apply_product_field_update(
   try:
     url = f"{SUPABASE_URL}/rest/v1/products?id=eq.{item_id}"
     payload = {field: val}
-    res = requests.patch(url, headers=HEADERS, json=payload, timeout=10)
+    res = requests.patch(url, headers=HEADERS, json=payload, timeout=8)
     if res.status_code in [200, 204]:
       clear_user_states(chat_id)
       products = load_products()
@@ -5012,4 +5125,11 @@ if __name__ == "__main__":
   reset_menu_button()
   threading.Thread(target=autopost_scheduler_loop, daemon=True).start()
   print("Бот Храм Паука запущен в режиме polling...")
-  bot.infinity_polling(skip_pending=True, timeout=20, long_polling_timeout=20)
+  while True:
+    try:
+      bot.infinity_polling(
+          skip_pending=True, timeout=20, long_polling_timeout=20
+      )
+    except Exception as e:
+      print(f"Ошибка polling, перезапуск через 3 сек: {e}")
+      time.sleep(3)
