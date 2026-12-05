@@ -895,7 +895,16 @@ def get_reply_markup(user_id):
 def _build_edit_picker_ui(notice=None):
   products = load_products()
   if not products:
-    return "В каталоге пока нет товаров.", None
+    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
+    kb.add(
+        telebot.types.InlineKeyboardButton(
+            "🛍 В каталог", callback_data="catalog"
+        ),
+        telebot.types.InlineKeyboardButton(
+            "❌ Закрыть", callback_data="cm_close"
+        ),
+    )
+    return "В каталоге пока нет товаров.", kb
 
   ordered_ids = list(products.keys())[:30]
   lines = ["✏️ <b>Выбери товар для редактирования:</b>"]
@@ -917,7 +926,8 @@ def _build_edit_picker_ui(notice=None):
         )
     )
   markup.add(
-      telebot.types.InlineKeyboardButton("❌ Закрыть", callback_data="cm_close")
+      telebot.types.InlineKeyboardButton("🛍 В каталог", callback_data="catalog"),
+      telebot.types.InlineKeyboardButton("❌ Закрыть", callback_data="cm_close"),
   )
   return "\n".join(lines), markup
 
@@ -984,6 +994,7 @@ def build_catalog_manager_menu(notice=None):
       telebot.types.InlineKeyboardButton(
           "🔮 Бусины кастома", callback_data="cm_list_bead"
       ),
+      telebot.types.InlineKeyboardButton("🛍 В каталог", callback_data="catalog"),
       telebot.types.InlineKeyboardButton(
           "❌ Закрыть", callback_data="cm_close"
       ),
@@ -1008,8 +1019,13 @@ def handle_admin_custom_catalog(message):
 def on_cm_close(call):
   bot.answer_callback_query(call.id, "Закрыто")
   clear_user_states(call.message.chat.id)
+  kb = telebot.types.InlineKeyboardMarkup()
+  kb.add(telebot.types.InlineKeyboardButton("🛍 В каталог", callback_data="catalog"))
   send_or_edit_admin_prompt(
-      call.message.chat.id, call.message.message_id, "Меню материалов закрыто."
+      call.message.chat.id,
+      call.message.message_id,
+      "Меню материалов закрыто.",
+      kb,
   )
 
 
@@ -1023,6 +1039,96 @@ def on_cm_back(call):
   send_or_edit_admin_prompt(
       call.message.chat.id, call.message.message_id, text, markup
   )
+
+
+def _format_cm_scope_label(entry):
+  b = bool(entry.get("for_bracelet", True))
+  l = bool(entry.get("for_lanyard", True))
+  if b and l:
+    return "Браслеты + Темляки/Брелоки"
+  if b:
+    return "Только браслеты"
+  if l:
+    return "Только темляки / брелоки"
+  return "Скрыто"
+
+
+def _build_cm_item_edit_ui(kind, idx, notice=None):
+  cat = load_custom_catalog(sync_remote=False)
+  bucket_map = {"color": "colors", "weave": "weaves", "bead": "beads"}
+  items = cat[bucket_map[kind]]
+  if idx < 0 or idx >= len(items):
+    return None, None
+  it = items[idx]
+  name = it.get("name") or "Без названия"
+  has_photo = "есть" if it.get("photo") else "нет"
+  mat_txt = (
+      escape_html(it.get("material"))
+      if not is_empty_criterion(it.get("material"))
+      else "<i>не задан</i>"
+  )
+  col_txt = (
+      escape_html(it.get("color"))
+      if not is_empty_criterion(it.get("color"))
+      else "<i>не задан</i>"
+  )
+  variants = _parse_variants_raw(it.get("color_variants"))
+  vars_txt = escape_html(", ".join(variants)) if variants else "<i>нет</i>"
+  extra = int(it.get("extra_price") or 0)
+  scope_txt = escape_html(_format_cm_scope_label(it))
+
+  lines = [f"✏️ <b>Редактирование позиции:</b> {escape_html(name)}\n"]
+  if notice:
+    lines.append(f"<i>{escape_html(notice)}</i>\n")
+  lines.append(f"🖼 Фото: <b>{has_photo}</b>")
+  lines.append(f"🧵 Материал: {mat_txt}")
+  lines.append(f"🎨 Цвет / отделка: {col_txt}")
+  if kind == "bead":
+    lines.append(f"🎛 Варианты цвета: {vars_txt}")
+    lines.append(f"💵 Доплата в кастоме: <b>+{extra} ₽</b>")
+    lines.append(f"📐 Доступность: <b>{scope_txt}</b>")
+
+  markup = telebot.types.InlineKeyboardMarkup(row_width=2)
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "📝 Название", callback_data=f"cm_ef_{kind}_{idx}_name"
+      ),
+      telebot.types.InlineKeyboardButton(
+          "🖼 Фото", callback_data=f"cm_ef_{kind}_{idx}_photo"
+      ),
+  )
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "🧵 Материал", callback_data=f"cm_ef_{kind}_{idx}_material"
+      ),
+      telebot.types.InlineKeyboardButton(
+          "🎨 Цвет/отделка", callback_data=f"cm_ef_{kind}_{idx}_color"
+      ),
+  )
+  if kind == "bead":
+    markup.add(
+        telebot.types.InlineKeyboardButton(
+            "🎛 Варианты цвета", callback_data=f"cm_ef_{kind}_{idx}_variants"
+        ),
+        telebot.types.InlineKeyboardButton(
+            "💵 Доплата", callback_data=f"cm_ef_{kind}_{idx}_extra"
+        ),
+    )
+    markup.add(
+        telebot.types.InlineKeyboardButton(
+            "📐 Доступность", callback_data=f"cm_ef_{kind}_{idx}_scope"
+        ),
+        telebot.types.InlineKeyboardButton(
+            "🛍 В «Бусины»", callback_data=f"cm_to_shop_{idx}"
+        ),
+    )
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "🔙 К списку", callback_data=f"cm_list_{kind}"
+      ),
+      telebot.types.InlineKeyboardButton("🛍 В каталог", callback_data="catalog"),
+  )
+  return "\n".join(lines), markup
 
 
 def _render_cm_kind_list(chat_id, message_id, kind, notice=None):
@@ -1056,6 +1162,8 @@ def _render_cm_kind_list(chat_id, message_id, kind, notice=None):
         meta_parts.append("цвета: " + ", ".join(variants))
       elif len(variants) == 1:
         meta_parts.append("цвет: " + variants[0])
+      if kind == "bead":
+        meta_parts.append(_format_cm_scope_label(it))
       meta_txt = f" [{', '.join(meta_parts)}]" if meta_parts else ""
       lines.append(
           f"{idx}. {has_photo}"
@@ -1070,21 +1178,198 @@ def _render_cm_kind_list(chat_id, message_id, kind, notice=None):
       telebot.types.InlineKeyboardButton("🔙 Назад", callback_data="cm_back"),
   )
   for idx, it in enumerate(items):
-    label = str(it.get("name") or f"#{idx + 1}")[:22]
+    label = str(it.get("name") or f"#{idx + 1}")[:18]
     row_btns = [
         telebot.types.InlineKeyboardButton(
+            f"✏️ {label}", callback_data=f"cm_edit_{kind}_{idx}"
+        ),
+        telebot.types.InlineKeyboardButton(
             f"🗑 {label}", callback_data=f"cm_del_{kind}_{idx}"
-        )
+        ),
     ]
     if kind == "bead":
       row_btns.append(
           telebot.types.InlineKeyboardButton(
-              "🛍 В «Бусины»", callback_data=f"cm_to_shop_{idx}"
+              "🛍", callback_data=f"cm_to_shop_{idx}"
           )
       )
     markup.row(*row_btns)
+  markup.add(
+      telebot.types.InlineKeyboardButton("🛍 В каталог", callback_data="catalog")
+  )
 
   send_or_edit_admin_prompt(chat_id, message_id, "\n".join(lines), markup)
+
+
+@bot.callback_query_handler(
+    func=lambda call: call.data.startswith("cm_edit_")
+    and call.from_user.id == ADMIN_ID
+)
+def on_cm_edit_item(call):
+  bot.answer_callback_query(call.id)
+  rest = call.data.replace("cm_edit_", "", 1)
+  parts = rest.split("_", 1)
+  if len(parts) != 2 or not parts[1].isdigit():
+    return
+  kind, idx = parts[0], int(parts[1])
+  text, markup = _build_cm_item_edit_ui(kind, idx)
+  if not text:
+    bot.send_message(call.message.chat.id, "❌ Позиция не найдена.")
+    return
+  send_or_edit_admin_prompt(
+      call.message.chat.id, call.message.message_id, text, markup
+  )
+
+
+@bot.callback_query_handler(
+    func=lambda call: call.data.startswith("cm_setscope_")
+    and call.from_user.id == ADMIN_ID
+)
+def on_cm_set_scope_direct(call):
+  bot.answer_callback_query(call.id, "Сохранено")
+  # формат: cm_setscope_{kind}_{idx}_{mode}
+  rest = call.data.replace("cm_setscope_", "", 1)
+  parts = rest.split("_")
+  if len(parts) < 3 or not parts[1].isdigit():
+    return
+  kind, idx = parts[0], int(parts[1])
+  mode = "_".join(parts[2:])
+  updates = {}
+  if mode == "both":
+    updates = {"for_bracelet": True, "for_lanyard": True}
+  elif mode == "bracelet":
+    updates = {"for_bracelet": True, "for_lanyard": False}
+  elif mode == "lanyard":
+    updates = {"for_bracelet": False, "for_lanyard": True}
+  else:
+    return
+  admin_states.pop(call.message.chat.id, None)
+  update_custom_catalog_entry(kind, idx, updates)
+  text, markup = _build_cm_item_edit_ui(
+      kind, idx, notice="Доступность обновлена"
+  )
+  if text:
+    send_or_edit_admin_prompt(
+        call.message.chat.id, call.message.message_id, text, markup
+    )
+
+
+@bot.callback_query_handler(
+    func=lambda call: call.data.startswith("cm_ef_")
+    and call.from_user.id == ADMIN_ID
+)
+def on_cm_edit_field_start(call):
+  bot.answer_callback_query(call.id)
+  # формат: cm_ef_{kind}_{idx}_{field}
+  rest = call.data.replace("cm_ef_", "", 1)
+  parts = rest.split("_")
+  if len(parts) < 3 or not parts[1].isdigit():
+    return
+  kind, idx = parts[0], int(parts[1])
+  field = "_".join(parts[2:])
+  chat_id = call.message.chat.id
+
+  if field == "scope":
+    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
+    kb.add(
+        telebot.types.InlineKeyboardButton(
+            "🪢 Браслеты + Темляки/Брелоки",
+            callback_data=f"cm_setscope_{kind}_{idx}_both",
+        ),
+        telebot.types.InlineKeyboardButton(
+            "⌚ Только браслеты",
+            callback_data=f"cm_setscope_{kind}_{idx}_bracelet",
+        ),
+        telebot.types.InlineKeyboardButton(
+            "🔪 Только темляки / брелоки",
+            callback_data=f"cm_setscope_{kind}_{idx}_lanyard",
+        ),
+        telebot.types.InlineKeyboardButton(
+            "🔙 Назад", callback_data=f"cm_edit_{kind}_{idx}"
+        ),
+    )
+    send_or_edit_admin_prompt(
+        chat_id,
+        call.message.message_id,
+        "📐 Выбери доступность бусины в конструкторах:",
+        kb,
+    )
+    return
+
+  admin_states[chat_id] = {
+      "step": "cm_edit_save",
+      "cm_kind": kind,
+      "cm_idx": idx,
+      "cm_field": field,
+      "msg_id": call.message.message_id,
+  }
+  prompts = {
+      "name": "✍️ Введи новое <b>название</b>:",
+      "photo": "📸 Пришли <b>новое фото</b> или нажми «⏭ Пропустить»:",
+      "material": "🧵 Введи новый <b>материал</b> или нажми «⏭ Пропустить»:",
+      "color": "🎨 Введи новый <b>цвет / отделку</b> или нажми «⏭ Пропустить»:",
+      "variants": (
+          "🎛 Введи <b>варианты цвета</b> через запятую или нажми"
+          " «⏭ Пропустить»:"
+      ),
+      "extra": (
+          "💵 Введи <b>доплату в кастоме</b> (число, например <code>0</code>"
+          " или <code>200</code>) или нажми «⏭ Пропустить»:"
+      ),
+  }
+  kb = telebot.types.InlineKeyboardMarkup(row_width=1)
+  if field != "name":
+    kb.add(
+        telebot.types.InlineKeyboardButton(
+            "⏭ Пропустить / очистить",
+            callback_data=f"cm_efclear_{kind}_{idx}_{field}",
+        )
+    )
+  kb.add(
+      telebot.types.InlineKeyboardButton(
+          "🔙 Назад", callback_data=f"cm_edit_{kind}_{idx}"
+      )
+  )
+  send_or_edit_admin_prompt(
+      chat_id,
+      call.message.message_id,
+      prompts.get(field, "✍️ Введи новое значение:"),
+      kb,
+  )
+
+
+@bot.callback_query_handler(
+    func=lambda call: call.data.startswith("cm_efclear_")
+    and call.from_user.id == ADMIN_ID
+)
+def on_cm_edit_field_clear(call):
+  bot.answer_callback_query(call.id, "Очищено")
+  rest = call.data.replace("cm_efclear_", "", 1)
+  parts = rest.split("_")
+  if len(parts) < 3 or not parts[1].isdigit():
+    return
+  kind, idx = parts[0], int(parts[1])
+  field = "_".join(parts[2:])
+  admin_states.pop(call.message.chat.id, None)
+
+  updates = {}
+  if field == "photo":
+    updates["photo"] = None
+  elif field == "material":
+    updates["material"] = None
+  elif field == "color":
+    updates["color"] = None
+  elif field == "variants":
+    updates["color_variants"] = []
+  elif field == "extra":
+    updates["extra_price"] = 0
+
+  update_custom_catalog_entry(kind, idx, updates)
+  text, markup = _build_cm_item_edit_ui(kind, idx, notice="Поле очищено")
+  if text:
+    send_or_edit_admin_prompt(
+        call.message.chat.id, call.message.message_id, text, markup
+    )
 
 
 @bot.callback_query_handler(
@@ -1632,6 +1917,50 @@ def handle_cm_steps_text_or_photo(message):
     bot.send_message(chat_id, "Действие отменено.")
     return
 
+  if step == "cm_edit_save":
+    idx = st.get("cm_idx", 0)
+    field = st.get("cm_field")
+    updates = {}
+
+    if field == "photo":
+      if message.photo:
+        updates["photo"] = message.photo[-1].file_id
+      elif message.text and is_empty_criterion(message.text):
+        updates["photo"] = None
+      else:
+        bot.send_message(chat_id, "❌ Пришли фото или нажми «⏭ Пропустить / очистить».")
+        return
+    else:
+      raw = (message.text or "").strip()
+      if not raw:
+        bot.send_message(chat_id, "❌ Значение не может быть пустым.")
+        return
+      if field == "name":
+        updates["name"] = raw
+      elif field == "material":
+        updates["material"] = None if is_empty_criterion(raw) else raw
+      elif field == "color":
+        updates["color"] = None if is_empty_criterion(raw) else raw
+      elif field == "variants":
+        updates["color_variants"] = [] if is_empty_criterion(raw) else _parse_variants_raw(raw)
+      elif field == "extra":
+        cleaned = raw.replace("₽", "").replace(" ", "")
+        if is_empty_criterion(cleaned):
+          updates["extra_price"] = 0
+        else:
+          try:
+            updates["extra_price"] = max(0, int(cleaned))
+          except ValueError:
+            bot.send_message(chat_id, "❌ Введи число, например <code>0</code> или <code>200</code>:", parse_mode="HTML")
+            return
+
+    admin_states.pop(chat_id, None)
+    update_custom_catalog_entry(kind, idx, updates)
+    text, markup = _build_cm_item_edit_ui(kind, idx, notice="Сохранено")
+    if text:
+      bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+    return
+
   if step == "cm_existing_bead_shop_price":
     idx = st.get("cm_idx", 0)
     raw = (message.text or "").strip().replace("₽", "").replace(" ", "")
@@ -1739,15 +2068,24 @@ def handle_cm_steps_text_or_photo(message):
     _ask_cm_add_to_beads_category(chat_id)
 
 
+def _with_catalog_btn(reply_markup=None):
+  kb = reply_markup if reply_markup is not None else telebot.types.InlineKeyboardMarkup()
+  for row in kb.keyboard:
+    for btn in row:
+      if getattr(btn, "callback_data", None) == "catalog":
+        return kb
+  kb.add(telebot.types.InlineKeyboardButton("🛍 В каталог", callback_data="catalog"))
+  return kb
+
+
 def _send_or_edit_custom(chat_id, message_id, text, reply_markup=None):
+  kb = _with_catalog_btn(reply_markup)
   try:
     bot.edit_message_text(
-        text, chat_id, message_id, parse_mode="HTML", reply_markup=reply_markup
+        text, chat_id, message_id, parse_mode="HTML", reply_markup=kb
     )
   except Exception:
-    bot.send_message(
-        chat_id, text, parse_mode="HTML", reply_markup=reply_markup
-    )
+    bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=kb)
 
 
 def _send_visual_guide(chat_id, title, photo_id):
@@ -3034,7 +3372,10 @@ def build_schedules_menu(chat_id, notice=None):
   markup.add(
       telebot.types.InlineKeyboardButton(
           "🚀 Запустить автопост сейчас", callback_data="sched_run_now"
-      )
+      ),
+      telebot.types.InlineKeyboardButton(
+          "🛍 В каталог", callback_data="catalog"
+      ),
   )
   return "\n".join(lines), markup
 
@@ -3594,6 +3935,7 @@ def _finalize_new_product(chat_id):
         telebot.types.InlineKeyboardButton(
             "➕ Добавить ещё", callback_data="admin_reopen_add"
         ),
+        telebot.types.InlineKeyboardButton("🛍 В каталог", callback_data="catalog"),
     )
     bot.send_message(
         chat_id,
@@ -3763,6 +4105,9 @@ def _send_add_category_menu(chat_id, message_id=None):
             cat_name, callback_data=f"admin_cat_{cat_key}"
         )
     )
+  markup.add(
+      telebot.types.InlineKeyboardButton("🛍 В каталог", callback_data="catalog")
+  )
   text = "🛠 <b>Добавление нового товара</b>\n\nВыбери категорию:"
   if message_id:
     send_or_edit_admin_prompt(chat_id, message_id, text, markup)
@@ -4076,14 +4421,13 @@ def handle_broadcast_decision(call):
 
 
 def send_or_edit_admin_prompt(chat_id, message_id, text, reply_markup=None):
+  kb = _with_catalog_btn(reply_markup)
   try:
     bot.edit_message_text(
-        text, chat_id, message_id, parse_mode="HTML", reply_markup=reply_markup
+        text, chat_id, message_id, parse_mode="HTML", reply_markup=kb
     )
   except Exception:
-    bot.send_message(
-        chat_id, text, parse_mode="HTML", reply_markup=reply_markup
-    )
+    bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=kb)
 
 
 def _build_variants_manager_ui(item_id, item, notice=None):
