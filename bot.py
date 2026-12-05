@@ -24,6 +24,7 @@ CUSTOM_LANYARD_PRICE = int(os.environ.get("CUSTOM_LANYARD_PRICE", "950"))
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CUSTOM_CATALOG_FILE = os.path.join(BASE_DIR, "custom_catalog.json")
+PRODUCT_VARIANTS_FILE = os.path.join(BASE_DIR, "product_variants.json")
 
 SUPABASE_URL = os.environ.get(
     "SUPABASE_URL", "https://cztrrtvajptalfjdfpmy.supabase.co"
@@ -40,6 +41,7 @@ HEADERS = {
 }
 
 user_carts = {}
+user_selected_colors = {}  # {(chat_id, item_id): "Патина"}
 checkout_states = {}
 admin_states = {}
 channel_publish_states = {}
@@ -179,6 +181,89 @@ ELASTIC_PATTERN_OPTIONS = [
 ]
 
 
+# --- ВАРИАНТЫ ЦВЕТОВ У ТОВАРОВ (КНОПКИ ПОД КАРТОЧКОЙ) ---
+def _parse_variants_raw(raw):
+  if not raw:
+    return []
+  if isinstance(raw, list):
+    return [str(x).strip() for x in raw if str(x).strip()]
+  if isinstance(raw, str):
+    s = raw.strip()
+    if not s:
+      return []
+    if s.startswith("["):
+      try:
+        parsed = json.loads(s)
+        if isinstance(parsed, list):
+          return [str(x).strip() for x in parsed if str(x).strip()]
+      except Exception:
+        pass
+    return [part.strip() for part in s.split(",") if part.strip()]
+  return []
+
+
+def _load_local_variants():
+  if os.path.exists(PRODUCT_VARIANTS_FILE):
+    try:
+      with open(PRODUCT_VARIANTS_FILE, "r", encoding="utf-8") as f:
+        data = json.load(f)
+        if isinstance(data, dict):
+          return {
+              str(k): _parse_variants_raw(v) for k, v in data.items()
+          }
+    except Exception as e:
+      print(f"Ошибка чтения локальных вариантов цветов: {e}")
+  return {}
+
+
+def _save_local_variants(data):
+  try:
+    with open(PRODUCT_VARIANTS_FILE, "w", encoding="utf-8") as f:
+      json.dump(data, f, ensure_ascii=False, indent=2)
+  except Exception as e:
+    print(f"Ошибка записи локальных вариантов цветов: {e}")
+
+
+def get_item_color_variants(item_id, item_dict=None):
+  local_map = _load_local_variants()
+  sid = str(item_id)
+  if sid in local_map:
+    return local_map[sid]
+  if isinstance(item_dict, dict):
+    parsed = _parse_variants_raw(item_dict.get("color_variants"))
+    if parsed:
+      return parsed
+  return []
+
+
+def set_item_color_variants(item_id, variants_list):
+  sid = str(item_id)
+  cleaned = []
+  seen = set()
+  for v in variants_list or []:
+    name = str(v).strip()
+    if name and name.lower() not in seen:
+      seen.add(name.lower())
+      cleaned.append(name)
+
+  local_map = _load_local_variants()
+  local_map[sid] = cleaned
+  _save_local_variants(local_map)
+
+  # Пробуем обновить колонку color_variants в Supabase, если она есть
+  try:
+    url = f"{SUPABASE_URL}/rest/v1/products?id=eq.{sid}"
+    requests.patch(
+        url,
+        headers=HEADERS,
+        json={"color_variants": cleaned},
+        timeout=10,
+    )
+  except Exception:
+    pass
+  return cleaned
+
+
 # --- СПРАВОЧНИК МАТЕРИАЛОВ И БУСИН ДЛЯ КАСТОМОВ И БУСИН ---
 def _default_custom_catalog():
   return {
@@ -232,10 +317,14 @@ def load_custom_catalog():
               "photo": r.get("photo"),
               "extra_price": int(r.get("extra_price") or 0),
               "for_bracelet": bool(
-                  r.get("for_bracelet") if r.get("for_bracelet") is not None else True
+                  r.get("for_bracelet")
+                  if r.get("for_bracelet") is not None
+                  else True
               ),
               "for_lanyard": bool(
-                  r.get("for_lanyard") if r.get("for_lanyard") is not None else True
+                  r.get("for_lanyard")
+                  if r.get("for_lanyard") is not None
+                  else True
               ),
           }
           if not entry["name"]:
@@ -302,7 +391,9 @@ def delete_custom_catalog_entry(kind, index):
   return True
 
 
-def add_bead_to_main_beads_category(name, photo_id, price, material="Ручная работа / литьё", time_str="2-4 дня"):
+def add_bead_to_main_beads_category(
+    name, photo_id, price, material="Ручная работа / литьё", time_str="2-4 дня"
+):
   generated_id = str(uuid.uuid4())
   payload = {
       "id": generated_id,
@@ -369,6 +460,7 @@ def format_db_user_html(row):
 
 
 def load_products():
+  local_variants = _load_local_variants()
   try:
     url = f"{SUPABASE_URL}/rest/v1/products?select=*"
     response = requests.get(url, headers=HEADERS, timeout=10)
@@ -376,7 +468,9 @@ def load_products():
       rows = response.json()
       products_dict = {}
       for row in rows:
-        p_id = row.get("id")
+        p_id = str(row.get("id"))
+        db_vars = _parse_variants_raw(row.get("color_variants"))
+        variants = local_variants.get(p_id) if p_id in local_variants else db_vars
         products_dict[p_id] = {
             "category": row.get("category"),
             "name": row.get("name"),
@@ -385,6 +479,7 @@ def load_products():
             "material": row.get("material"),
             "meaning": row.get("meaning"),
             "time": row.get("time"),
+            "color_variants": variants,
         }
       return products_dict
   except Exception as e:
@@ -679,7 +774,7 @@ def send_order_to_admin(order_id, chat_id, user_info, cart, total):
     print(f"Ошибка отправки уведомления админу: {e}")
 
 
-# --- АДМИНКА: СПРАВОЧНИК МАТЕРИАЛОВ И БУСИН (С ФОТО И ПОПОЛНЕНИЕМ КАТАЛОГА) ---
+# --- АДМИНКА: СПРАВОЧНИК МАТЕРИАЛОВ И БУСИН ---
 def build_catalog_manager_menu(notice=None):
   cat = load_custom_catalog()
   lines = ["🧩 <b>Материалы и бусины для кастомов и каталога</b>\n"]
@@ -773,7 +868,8 @@ def _render_cm_kind_list(chat_id, message_id, kind, notice=None):
         if joined:
           scope = f" [{joined}]"
       lines.append(
-          f"{idx}. {has_photo} <b>{escape_html(it.get('name'))}</b>{extra_txt}{escape_html(scope)}"
+          f"{idx}. {has_photo}"
+          f" <b>{escape_html(it.get('name'))}</b>{extra_txt}{escape_html(scope)}"
       )
 
   markup = telebot.types.InlineKeyboardMarkup(row_width=2)
@@ -781,9 +877,7 @@ def _render_cm_kind_list(chat_id, message_id, kind, notice=None):
       telebot.types.InlineKeyboardButton(
           "➕ Добавить", callback_data=f"cm_add_{kind}"
       ),
-      telebot.types.InlineKeyboardButton(
-          "🔙 Назад", callback_data="cm_back"
-      ),
+      telebot.types.InlineKeyboardButton("🔙 Назад", callback_data="cm_back"),
   )
   for idx, it in enumerate(items):
     label = str(it.get("name") or f"#{idx + 1}")[:22]
@@ -793,9 +887,7 @@ def _render_cm_kind_list(chat_id, message_id, kind, notice=None):
         )
     )
 
-  send_or_edit_admin_prompt(
-      chat_id, message_id, "\n".join(lines), markup
-  )
+  send_or_edit_admin_prompt(chat_id, message_id, "\n".join(lines), markup)
 
 
 @bot.callback_query_handler(
@@ -851,9 +943,17 @@ def on_cm_add(call):
       },
   }
   prompts = {
-      "color": "✍️ Введи <b>название цвета паракорда</b> (например: <code>Хаки</code>):",
-      "weave": "✍️ Введи <b>название плетения</b> (например: <code>Змеиный узел</code>):",
-      "bead": "✍️ Введи <b>название бусины</b> (например: <code>Череп самурая</code>):",
+      "color": (
+          "✍️ Введи <b>название цвета паракорда</b> (например: <code>Хаки</code>):"
+      ),
+      "weave": (
+          "✍️ Введи <b>название плетения</b> (например: <code>Змеиный"
+          " узел</code>):"
+      ),
+      "bead": (
+          "✍️ Введи <b>название бусины</b> (например: <code>Череп"
+          " самурая</code>):"
+      ),
   }
   send_or_edit_admin_prompt(chat_id, call.message.message_id, prompts[kind])
 
@@ -920,7 +1020,8 @@ def _ask_cm_add_to_beads_category(chat_id, message_id=None):
   send_or_edit_admin_prompt(
       chat_id,
       message_id,
-      "🛍 Добавить эту бусину также в отдельный раздел каталога <b>«Бусины, фигурки»</b>?",
+      "🛍 Добавить эту бусину также в отдельный раздел каталога"
+      " <b>«Бусины, фигурки»</b>?",
       markup,
   )
 
@@ -987,7 +1088,8 @@ def on_cm_shop_bead_yes(call):
   send_or_edit_admin_prompt(
       chat_id,
       call.message.message_id,
-      "💵 Введи <b>цену бусины для раздела «Бусины, фигурки»</b> (число, например: <code>450</code>):",
+      "💵 Введи <b>цену бусины для раздела «Бусины, фигурки»</b> (число,"
+      " например: <code>450</code>):",
   )
 
 
@@ -1019,7 +1121,8 @@ def handle_cm_steps_text_or_photo(message):
     st["step"] = "cm_photo"
     bot.send_message(
         chat_id,
-        "📸 Пришли <b>фотографию для наглядного пособия</b> (или напиши <code>нет</code>):",
+        "📸 Пришли <b>фотографию для наглядного пособия</b> (или напиши"
+        " <code>нет</code>):",
         parse_mode="HTML",
     )
 
@@ -1030,7 +1133,9 @@ def handle_cm_steps_text_or_photo(message):
       st["data"]["photo"] = None
     else:
       bot.send_message(
-          chat_id, "❌ Пришли фото или напиши <code>нет</code>.", parse_mode="HTML"
+          chat_id,
+          "❌ Пришли фото или напиши <code>нет</code>.",
+          parse_mode="HTML",
       )
       return
 
@@ -1038,7 +1143,8 @@ def handle_cm_steps_text_or_photo(message):
       st["step"] = "cm_extra_price"
       bot.send_message(
           chat_id,
-          "💵 Введи <b>доплату за бусину в кастоме</b> (число, например <code>0</code> или <code>250</code>):",
+          "💵 Введи <b>доплату за бусину в кастоме</b> (число, например"
+          " <code>0</code> или <code>250</code>):",
           parse_mode="HTML",
       )
     else:
@@ -1049,7 +1155,11 @@ def handle_cm_steps_text_or_photo(message):
     try:
       st["data"]["extra_price"] = max(0, int(raw))
     except ValueError:
-      bot.send_message(chat_id, "❌ Введи число (например <code>0</code> или <code>200</code>):", parse_mode="HTML")
+      bot.send_message(
+          chat_id,
+          "❌ Введи число (например <code>0</code> или <code>200</code>):",
+          parse_mode="HTML",
+      )
       return
 
     st["step"] = "cm_scope"
@@ -1078,7 +1188,11 @@ def handle_cm_steps_text_or_photo(message):
       if price <= 0:
         raise ValueError()
     except ValueError:
-      bot.send_message(chat_id, "❌ Введи положительное число (например <code>450</code>):", parse_mode="HTML")
+      bot.send_message(
+          chat_id,
+          "❌ Введи положительное число (например <code>450</code>):",
+          parse_mode="HTML",
+      )
       return
     _finalize_cm_entry(chat_id, add_to_shop=True, shop_price=price)
 
@@ -1109,14 +1223,15 @@ def _send_visual_guide(chat_id, title, photo_id):
       pass
   bot.send_message(
       chat_id,
-      f"ℹ️ Для позиции «<b>{escape_html(title)}</b>» фото-пример пока не загружен.",
+      f"ℹ️ Для позиции «<b>{escape_html(title)}</b>» фото-пример пока не"
+      " загружен.",
       parse_mode="HTML",
   )
 
 
 def _start_paracord_builder(chat_id, mode, message_id=None):
   custom_builder_states[chat_id] = {
-      "mode": mode,  # "bracelet_paracord" | "lanyard"
+      "mode": mode,
       "step": "thickness",
       "data": {},
   }
@@ -1327,7 +1442,8 @@ def _ask_wrist_or_note_step(chat_id, message_id=None):
         chat_id,
         message_id,
         "📝 Укажи <b>длину или пожелания по темляку/брелоку</b> "
-        "(например: <code>длина 12 см, под складной нож</code> или <code>стандарт</code>):",
+        "(например: <code>длина 12 см, под складной нож</code> или"
+        " <code>стандарт</code>):",
         markup,
     )
   else:
@@ -1565,7 +1681,8 @@ def on_cb_cust_thick(call):
   _send_or_edit_custom(
       call.message.chat.id,
       call.message.message_id,
-      "✍️ Напиши <b>толщину паракорда</b> текстом (например: <code>4 мм</code> или <code>2 мм</code>):",
+      "✍️ Напиши <b>толщину паракорда</b> текстом (например: <code>4 мм</code>"
+      " или <code>2 мм</code>):",
   )
 
 
@@ -1994,10 +2111,16 @@ def build_channel_post_text(item):
   hook = _build_item_hook(item)
   custom_note = _build_item_customization_note(item)
   cta = _build_item_cta(item)
+  variants = _parse_variants_raw(item.get("color_variants"))
 
   lines = [f"🕸 <b>{name}</b>", f"<i>{hook}</i>", ""]
   if item.get("material"):
     lines.append(f"🧵 Материал: {escape_html(item.get('material'))}")
+  if variants:
+    lines.append(
+        "🎨 Варианты исполнения:"
+        f" <b>{escape_html(', '.join(variants))}</b>"
+    )
   if item.get("meaning"):
     lines.append(f"🔮 Значение: {escape_html(item.get('meaning'))}")
   lines.append(f"💵 Цена: <b>{escape_html(item.get('price', 0))} ₽</b>")
@@ -3101,7 +3224,7 @@ def handle_broadcast_decision(call):
   show_main_menu(chat_id, user_id=ADMIN_ID)
 
 
-# --- АДМИНКА: УДАЛЕНИЕ И РЕДАКТИРОВАНИЕ ТОВАРА ---
+# --- АДМИНКА: УДАЛЕНИЕ, РЕДАКТИРОВАНИЕ И КНОПКИ ЦВЕТОВ ТОВАРА ---
 def send_or_edit_admin_prompt(chat_id, message_id, text, reply_markup=None):
   try:
     bot.edit_message_text(
@@ -3111,6 +3234,147 @@ def send_or_edit_admin_prompt(chat_id, message_id, text, reply_markup=None):
     bot.send_message(
         chat_id, text, parse_mode="HTML", reply_markup=reply_markup
     )
+
+
+def _build_variants_manager_ui(item_id, item, notice=None):
+  variants = get_item_color_variants(item_id, item)
+  lines = [
+      f"🎨 <b>Кнопки цветов товара:</b> {escape_html(item.get('name'))}\n"
+  ]
+  if notice:
+    lines.append(f"<i>{escape_html(notice)}</i>\n")
+  if variants:
+    lines.append(
+        "Текущие кнопки (нажми на цвет, чтобы удалить): <b>"
+        + escape_html(", ".join(variants))
+        + "</b>"
+    )
+  else:
+    lines.append("Кнопки цветов пока не добавлены.")
+
+  markup = telebot.types.InlineKeyboardMarkup(row_width=2)
+  for idx, v in enumerate(variants):
+    markup.add(
+        telebot.types.InlineKeyboardButton(
+            f"🗑 {v}", callback_data=f"var_del_{item_id}_{idx}"
+        )
+    )
+  markup.add(
+      telebot.types.InlineKeyboardButton(
+          "➕ Добавить цвет", callback_data=f"var_add_{item_id}"
+      ),
+      telebot.types.InlineKeyboardButton(
+          "🔙 К редактированию", callback_data=f"edit_item_{item_id}"
+      ),
+  )
+  return "\n".join(lines), markup
+
+
+@bot.callback_query_handler(
+    func=lambda call: call.data.startswith("var_menu_")
+    and call.from_user.id == ADMIN_ID
+)
+def admin_variants_menu(call):
+  item_id = call.data.replace("var_menu_", "", 1)
+  bot.answer_callback_query(call.id)
+  products = load_products()
+  item = products.get(item_id)
+  if not item:
+    bot.send_message(call.message.chat.id, "❌ Товар не найден.")
+    return
+  text, markup = _build_variants_manager_ui(item_id, item)
+  send_or_edit_admin_prompt(
+      call.message.chat.id, call.message.message_id, text, markup
+  )
+
+
+@bot.callback_query_handler(
+    func=lambda call: call.data.startswith("var_del_")
+    and call.from_user.id == ADMIN_ID
+)
+def admin_variants_delete(call):
+  rest = call.data.replace("var_del_", "", 1)
+  if "_" not in rest:
+    return
+  item_id, idx_str = rest.rsplit("_", 1)
+  if not idx_str.isdigit():
+    return
+  idx = int(idx_str)
+
+  products = load_products()
+  item = products.get(item_id)
+  if not item:
+    bot.answer_callback_query(call.id, "Товар не найден")
+    return
+
+  variants = get_item_color_variants(item_id, item)
+  if 0 <= idx < len(variants):
+    removed = variants.pop(idx)
+    set_item_color_variants(item_id, variants)
+    bot.answer_callback_query(call.id, f"Убрал «{removed}»")
+    text, markup = _build_variants_manager_ui(
+        item_id, item, notice=f"Удалён вариант: {removed}"
+    )
+    send_or_edit_admin_prompt(
+        call.message.chat.id, call.message.message_id, text, markup
+    )
+
+
+@bot.callback_query_handler(
+    func=lambda call: call.data.startswith("var_add_")
+    and call.from_user.id == ADMIN_ID
+)
+def admin_variants_add_prompt(call):
+  item_id = call.data.replace("var_add_", "", 1)
+  bot.answer_callback_query(call.id)
+  chat_id = call.message.chat.id
+  admin_states[chat_id] = {"step": "add_color_variant", "item_id": item_id}
+  send_or_edit_admin_prompt(
+      chat_id,
+      call.message.message_id,
+      "✍️ Введи название цвета для кнопки (например: <code>Серебро</code>,"
+      " <code>Патина</code> или <code>Бронза</code>)\nИли напиши"
+      " <code>/cancel</code> для отмены:",
+  )
+
+
+@bot.message_handler(
+    func=lambda msg: msg.chat.id in admin_states
+    and admin_states[msg.chat.id].get("step") == "add_color_variant"
+    and msg.from_user.id == ADMIN_ID
+)
+def admin_variants_save_new(message):
+  chat_id = message.chat.id
+  raw = (message.text or "").strip()
+  if not raw:
+    return
+  if raw.lower() in ("/cancel", "отмена"):
+    item_id = admin_states[chat_id].get("item_id")
+    clear_user_states(chat_id)
+    products = load_products()
+    if item_id and item_id in products:
+      text, markup = _build_variants_manager_ui(item_id, products[item_id])
+      bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
+    return
+
+  item_id = admin_states[chat_id]["item_id"]
+  clear_user_states(chat_id)
+
+  products = load_products()
+  item = products.get(item_id)
+  if not item:
+    bot.send_message(chat_id, "❌ Товар не найден.")
+    return
+
+  variants = get_item_color_variants(item_id, item)
+  if raw.lower() not in [v.lower() for v in variants]:
+    variants.append(raw)
+    set_item_color_variants(item_id, variants)
+
+  text, markup = _build_variants_manager_ui(
+      item_id, item, notice=f"Добавлена кнопка: {raw}"
+  )
+  bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
 
 
 @bot.callback_query_handler(
@@ -3123,6 +3387,10 @@ def admin_delete_item(call):
     url = f"{SUPABASE_URL}/rest/v1/products?id=eq.{item_id}"
     res = requests.delete(url, headers=HEADERS, timeout=10)
     if res.status_code in [200, 204]:
+      local_map = _load_local_variants()
+      if item_id in local_map:
+        del local_map[item_id]
+        _save_local_variants(local_map)
       bot.answer_callback_query(call.id, "🗑 Товар удален!")
       send_or_edit_admin_prompt(
           call.message.chat.id,
@@ -3152,6 +3420,8 @@ def admin_edit_item_start(call):
     return
 
   admin_states[chat_id] = {"step": "edit_field", "item_id": item_id}
+  variants = get_item_color_variants(item_id, item)
+  vars_str = ", ".join(variants) if variants else "нет"
 
   markup = telebot.types.InlineKeyboardMarkup(row_width=2)
   markup.add(
@@ -3179,6 +3449,11 @@ def admin_edit_item_start(call):
       ),
   )
   markup.add(
+      telebot.types.InlineKeyboardButton(
+          "🎨 Кнопки цветов", callback_data=f"var_menu_{item_id}"
+      )
+  )
+  markup.add(
       telebot.types.InlineKeyboardButton("🔙 Отмена", callback_data="catalog")
   )
 
@@ -3186,6 +3461,7 @@ def admin_edit_item_start(call):
       f"✏️ <b>Редактирование товара:</b> {escape_html(item.get('name'))}\n"
       f"💵 Цена: {escape_html(item.get('price'))} ₽\n"
       f"🧵 Материал: {escape_html(item.get('material'))}\n"
+      f"🎨 Кнопки цветов: <b>{escape_html(vars_str)}</b>\n"
       f"⏱ Срок: {escape_html(item.get('time'))}\n\n"
       f"Что именно ты хочешь изменить?"
   )
@@ -3285,7 +3561,7 @@ def admin_save_edited_field(message):
   show_main_menu(chat_id, user_id=ADMIN_ID)
 
 
-# --- КАТАЛОГ И ПРОСМОТР ТОВАРОВ ---
+# --- КАТАЛОГ, ВЫБОР ЦВЕТА КНОПКАМИ И ПРОСМОТР ТОВАРОВ ---
 @bot.callback_query_handler(func=lambda call: call.data == "catalog")
 def open_catalog(call):
   bot.answer_callback_query(call.id)
@@ -3362,20 +3638,9 @@ def open_runes_menu(call):
     bot.send_message(call.message.chat.id, text, reply_markup=markup)
 
 
-@bot.callback_query_handler(func=lambda call: call.data.startswith("cat_"))
-def view_category_item(call):
-  bot.answer_callback_query(call.id)
-  parts = call.data.split("_")
-  if parts[1] == "runes" and parts[2] in ["set", "single"]:
-    cat_key = f"{parts[1]}_{parts[2]}"
-    index = int(parts[3])
-  else:
-    cat_key = parts[1]
-    index = int(parts[2])
-
+def _render_catalog_card(chat_id, message_id, from_user_id, cat_key, index):
   products = load_products()
   cat_items = get_category_items(products, cat_key)
-
   markup = telebot.types.InlineKeyboardMarkup()
 
   if not cat_items:
@@ -3415,13 +3680,10 @@ def view_category_item(call):
       )
     try:
       bot.edit_message_text(
-          text,
-          call.message.chat.id,
-          call.message.message_id,
-          reply_markup=markup,
+          text, chat_id, message_id, reply_markup=markup
       )
     except Exception:
-      bot.send_message(call.message.chat.id, text, reply_markup=markup)
+      bot.send_message(chat_id, text, reply_markup=markup)
     return
 
   total_items = len(cat_items)
@@ -3434,17 +3696,45 @@ def view_category_item(call):
   meaning = item.get("meaning")
   time_val = item.get("time", "Не указан")
   current_photo = item.get("photo")
+  variants = get_item_color_variants(item_id, item)
+  chosen_variant = user_selected_colors.get((chat_id, str(item_id)))
+  if chosen_variant and chosen_variant not in variants:
+    chosen_variant = None
 
   meaning_str = f"🔮 Значение: {meaning}\n" if meaning else ""
+  variant_str = (
+      f"🎨 Выбранный цвет: {chosen_variant}\n"
+      if chosen_variant
+      else (
+          f"🎨 Варианты: {', '.join(variants)}\n"
+          if variants
+          else ""
+      )
+  )
   text = (
       f"📌 {name}\n\n"
       f"🧵 Материал: {material}\n"
+      f"{variant_str}"
       f"{meaning_str}"
       f"💵 Цена: {price} ₽\n"
       f"⏱ Срок изготовления: {time_val}"
   )
 
-  markup = telebot.types.InlineKeyboardMarkup()
+  markup = telebot.types.InlineKeyboardMarkup(row_width=3)
+  if variants:
+    var_btns = []
+    for v_idx, v_name in enumerate(variants):
+      prefix = "✅ " if v_name == chosen_variant else ""
+      var_btns.append(
+          telebot.types.InlineKeyboardButton(
+              f"{prefix}{v_name}",
+              callback_data=f"pickvar_{cat_key}_{index}_{v_idx}",
+          )
+      )
+    markup.row(*var_btns[:3])
+    for i in range(3, len(var_btns), 3):
+      markup.row(*var_btns[i : i + 3])
+
   markup.add(
       telebot.types.InlineKeyboardButton(
           "🛒 Добавить в корзину", callback_data=f"cart_add_{item_id}"
@@ -3464,7 +3754,7 @@ def view_category_item(call):
         )
     )
 
-  if call.from_user.id == ADMIN_ID:
+  if from_user_id == ADMIN_ID:
     markup.add(
         telebot.types.InlineKeyboardButton(
             "✏️ Редактировать", callback_data=f"edit_item_{item_id}"
@@ -3505,41 +3795,98 @@ def view_category_item(call):
     if current_photo:
       media = telebot.types.InputMediaPhoto(current_photo, caption=text)
       bot.edit_message_media(
-          media, call.message.chat.id, call.message.message_id, reply_markup=markup
+          media, chat_id, message_id, reply_markup=markup
       )
     else:
       bot.edit_message_text(
-          text,
-          call.message.chat.id,
-          call.message.message_id,
-          reply_markup=markup,
+          text, chat_id, message_id, reply_markup=markup
       )
   except Exception:
     try:
-      bot.delete_message(call.message.chat.id, call.message.message_id)
+      bot.delete_message(chat_id, message_id)
     except Exception:
       pass
     if current_photo:
-      bot.send_photo(
-          call.message.chat.id, current_photo, caption=text, reply_markup=markup
-      )
+      bot.send_photo(chat_id, current_photo, caption=text, reply_markup=markup)
     else:
-      bot.send_message(call.message.chat.id, text, reply_markup=markup)
+      bot.send_message(chat_id, text, reply_markup=markup)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("pickvar_"))
+def on_pick_color_variant(call):
+  rest = call.data.replace("pickvar_", "", 1)
+  parts = rest.rsplit("_", 3)
+  if len(parts) != 4:
+    bot.answer_callback_query(call.id)
+    return
+  cat_key, idx_str, v_idx_str = parts[0], parts[1], parts[3]
+  if not (idx_str.lstrip("-").isdigit() and v_idx_str.isdigit()):
+    bot.answer_callback_query(call.id)
+    return
+
+  index = int(idx_str)
+  v_idx = int(v_idx_str)
+  products = load_products()
+  cat_items = get_category_items(products, cat_key)
+  if not cat_items:
+    bot.answer_callback_query(call.id)
+    return
+
+  item_id, item = cat_items[index % len(cat_items)]
+  variants = get_item_color_variants(item_id, item)
+  if 0 <= v_idx < len(variants):
+    chosen = variants[v_idx]
+    chat_id = call.message.chat.id
+    user_selected_colors[(chat_id, str(item_id))] = chosen
+    bot.answer_callback_query(call.id, f"Выбран вариант: {chosen}")
+    _render_catalog_card(
+        chat_id, call.message.message_id, call.from_user.id, cat_key, index
+    )
+  else:
+    bot.answer_callback_query(call.id)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("cat_"))
+def view_category_item(call):
+  bot.answer_callback_query(call.id)
+  parts = call.data.split("_")
+  if parts[1] == "runes" and parts[2] in ["set", "single"]:
+    cat_key = f"{parts[1]}_{parts[2]}"
+    index = int(parts[3])
+  else:
+    cat_key = parts[1]
+    index = int(parts[2])
+
+  _render_catalog_card(
+      call.message.chat.id, call.message.message_id, call.from_user.id, cat_key, index
+  )
 
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("cart_add_"))
 def add_to_cart(call):
-  item_id = call.data.replace("cart_add_", "")
+  item_id = str(call.data.replace("cart_add_", "", 1))
   products = load_products()
   item = products.get(item_id)
   if not item:
     bot.answer_callback_query(call.id, "❌ Товар не найден.")
     return
+
   chat_id = call.message.chat.id
+  chosen_variant = user_selected_colors.get((chat_id, item_id))
+  variants = get_item_color_variants(item_id, item)
+  if chosen_variant and chosen_variant not in variants:
+    chosen_variant = None
+
+  cart_item = dict(item)
+  if chosen_variant:
+    cart_item["name"] = f"{item.get('name')} [{chosen_variant}]"
+    cart_item["selected_color"] = chosen_variant
+
   if chat_id not in user_carts:
     user_carts[chat_id] = []
-  user_carts[chat_id].append(item)
-  bot.answer_callback_query(call.id, "✅ Добавлено в корзину!")
+  user_carts[chat_id].append(cart_item)
+  msg_suffix = f" ({chosen_variant})" if chosen_variant else ""
+  bot.answer_callback_query(call.id, f"✅ Добавлено в корзину{msg_suffix}!")
 
 
 @bot.callback_query_handler(func=lambda call: call.data == "view_cart")
