@@ -51,6 +51,8 @@ channel_publish_states = {}
 custom_builder_states = {}
 schedule_states = {}
 _cm_saving_locks = set()
+_autopost_lock = threading.Lock()
+_last_autopost_ts = 0.0
 _fallback_schedules = [
     {"id": "default_1700", "time_str": "17:00", "enabled": True}
 ]
@@ -1227,7 +1229,6 @@ def on_cm_edit_item(call):
 )
 def on_cm_set_scope_direct(call):
   bot.answer_callback_query(call.id, "Сохранено")
-  # формат: cm_setscope_{kind}_{idx}_{mode}
   rest = call.data.replace("cm_setscope_", "", 1)
   parts = rest.split("_")
   if len(parts) < 3 or not parts[1].isdigit():
@@ -1260,7 +1261,6 @@ def on_cm_set_scope_direct(call):
 )
 def on_cm_edit_field_start(call):
   bot.answer_callback_query(call.id)
-  # формат: cm_ef_{kind}_{idx}_{field}
   rest = call.data.replace("cm_ef_", "", 1)
   parts = rest.split("_")
   if len(parts) < 3 or not parts[1].isdigit():
@@ -1928,7 +1928,9 @@ def handle_cm_steps_text_or_photo(message):
       elif message.text and is_empty_criterion(message.text):
         updates["photo"] = None
       else:
-        bot.send_message(chat_id, "❌ Пришли фото или нажми «⏭ Пропустить / очистить».")
+        bot.send_message(
+            chat_id, "❌ Пришли фото или нажми «⏭ Пропустить / очистить»."
+        )
         return
     else:
       raw = (message.text or "").strip()
@@ -1942,7 +1944,9 @@ def handle_cm_steps_text_or_photo(message):
       elif field == "color":
         updates["color"] = None if is_empty_criterion(raw) else raw
       elif field == "variants":
-        updates["color_variants"] = [] if is_empty_criterion(raw) else _parse_variants_raw(raw)
+        updates["color_variants"] = (
+            [] if is_empty_criterion(raw) else _parse_variants_raw(raw)
+        )
       elif field == "extra":
         cleaned = raw.replace("₽", "").replace(" ", "")
         if is_empty_criterion(cleaned):
@@ -1951,7 +1955,11 @@ def handle_cm_steps_text_or_photo(message):
           try:
             updates["extra_price"] = max(0, int(cleaned))
           except ValueError:
-            bot.send_message(chat_id, "❌ Введи число, например <code>0</code> или <code>200</code>:", parse_mode="HTML")
+            bot.send_message(
+                chat_id,
+                "❌ Введи число, например <code>0</code> или <code>200</code>:",
+                parse_mode="HTML",
+            )
             return
 
     admin_states.pop(chat_id, None)
@@ -2069,7 +2077,11 @@ def handle_cm_steps_text_or_photo(message):
 
 
 def _with_catalog_btn(reply_markup=None):
-  kb = reply_markup if reply_markup is not None else telebot.types.InlineKeyboardMarkup()
+  kb = (
+      reply_markup
+      if reply_markup is not None
+      else telebot.types.InlineKeyboardMarkup()
+  )
   for row in kb.keyboard:
     for btn in row:
       if getattr(btn, "callback_data", None) == "catalog":
@@ -3256,43 +3268,56 @@ def build_auto_digest_text(batch):
   return "\n".join(lines)
 
 
-def run_daily_channel_autopost(slot_label=None):
-  label = slot_label or datetime.now(LOCAL_TZ).strftime("%H:%M")
-  unposted = get_unposted_products_list()
-  if not unposted:
+def run_daily_channel_autopost(slot_label=None, min_interval_sec=120):
+  global _last_autopost_ts
+
+  if not _autopost_lock.acquire(blocking=False):
+    return
+
+  try:
+    now_ts = time.monotonic()
+    if min_interval_sec and (now_ts - _last_autopost_ts) < min_interval_sec:
+      return
+
+    label = slot_label or datetime.now(LOCAL_TZ).strftime("%H:%M")
+    unposted = get_unposted_products_list()
+    if not unposted:
+      try:
+        bot.send_message(
+            ADMIN_ID,
+            f"⚠️ <b>Автопост ({escape_html(label)}) не отправлен:</b> новые"
+            " товары для публикации закончились. Добавь позиции в каталог.",
+            parse_mode="HTML",
+        )
+      except Exception as e:
+        print(f"Ошибка уведомления админа об окончании запаса: {e}")
+      return
+
+    batch, approx_days = choose_auto_batch(unposted)
+    text = build_auto_digest_text(batch)
+    photos = _collect_unique_photos(batch)
+
+    send_payload_to_channel({"text": text, "photos": photos})
+    mark_products_as_posted(
+        [it.get("id") for it in batch if it.get("id") is not None]
+    )
+    _last_autopost_ts = time.monotonic()
+
+    left_after = len(unposted) - len(batch)
+    names_str = ", ".join(escape_html(it.get("name", "Товар")) for it in batch)
     try:
       bot.send_message(
           ADMIN_ID,
-          f"⚠️ <b>Автопост ({escape_html(label)}) не отправлен:</b> новые"
-          " товары для публикации закончились. Добавь позиции в каталог.",
+          f"✅ <b>Автопост ({escape_html(label)}) отправлен</b> ({len(batch)}"
+          f" шт.): {names_str}\n"
+          f"📦 Осталось свежих товаров: <b>{left_after}</b> "
+          f"(хватит примерно на <b>{approx_days}</b> постов/дн.).",
           parse_mode="HTML",
       )
     except Exception as e:
-      print(f"Ошибка уведомления админа об окончании запаса: {e}")
-    return
-
-  batch, approx_days = choose_auto_batch(unposted)
-  text = build_auto_digest_text(batch)
-  photos = _collect_unique_photos(batch)
-
-  send_payload_to_channel({"text": text, "photos": photos})
-  mark_products_as_posted(
-      [it.get("id") for it in batch if it.get("id") is not None]
-  )
-
-  left_after = len(unposted) - len(batch)
-  names_str = ", ".join(escape_html(it.get("name", "Товар")) for it in batch)
-  try:
-    bot.send_message(
-        ADMIN_ID,
-        f"✅ <b>Автопост ({escape_html(label)}) отправлен</b> ({len(batch)}"
-        f" шт.): {names_str}\n"
-        f"📦 Осталось свежих товаров: <b>{left_after}</b> "
-        f"(хватит примерно на <b>{approx_days}</b> постов/дн.).",
-        parse_mode="HTML",
-    )
-  except Exception as e:
-    print(f"Ошибка уведомления админа об автопосте: {e}")
+      print(f"Ошибка уведомления админа об автопосте: {e}")
+  finally:
+    _autopost_lock.release()
 
 
 def autopost_scheduler_loop():
@@ -3475,7 +3500,7 @@ def on_sched_delete(call):
 def on_sched_run_now(call):
   bot.answer_callback_query(call.id, "Запускаю...")
   chat_id = call.message.chat.id
-  run_daily_channel_autopost(slot_label="ручной запуск")
+  run_daily_channel_autopost(slot_label="ручной запуск", min_interval_sec=5)
   text, markup = build_schedules_menu(
       chat_id, notice="Выполнен ручной запуск автопоста."
   )
