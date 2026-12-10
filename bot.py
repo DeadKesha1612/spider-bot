@@ -45,7 +45,7 @@ HEADERS = {
 
 EMPTY_TOKENS = {"-", "—", "–", "нет", "без", "пропустить", "пусто"}
 
-# Эмодзи-кружочки для автоматического формирования кнопок сочетаний
+# Эмодзи-кружочки для автоматического формирования кнопок цветов и сочетаний
 COLOR_EMOJI = {
     "черный": "⚫",
     "чёрный": "⚫",
@@ -65,7 +65,7 @@ COLOR_EMOJI = {
     "бирюзовый": "🔵",
 }
 DEFAULT_COLOR_EMOJI = "🎨"
-COMBO_ROWS_PER_PAGE = 3  # 3 ряда * 2 кнопки = 6 сочетаний на страницу
+COMBO_ROWS_PER_PAGE = 3  # 3 ряда * 2 кнопки = 6 вариантов на страницу
 
 user_carts = {}
 user_selected_colors = {}
@@ -309,12 +309,44 @@ def get_color_circle(color_name):
   return DEFAULT_COLOR_EMOJI
 
 
+def get_base_colors_for_item(item_id, item_dict=None):
+  raw = get_item_color_variants(item_id, item_dict)
+  cleaned = []
+  seen = set()
+  for entry in raw:
+    for part in str(entry).split("+"):
+      name = part.strip()
+      if name and name.lower() not in seen:
+        seen.add(name.lower())
+        cleaned.append(name)
+  return cleaned
+
+
+def build_color_submenu_options(base_colors, base_color):
+  """
+  Возвращает:
+  - single_opt: {"value": base_color, "label": f"{emoji} Только {base_color}"}
+  - pair_opts: сочетания base_color с остальными цветами из base_colors
+  """
+  e_base = get_color_circle(base_color)
+  single_opt = {
+      "value": base_color,
+      "label": f"{e_base} Только {base_color}",
+  }
+  pair_opts = []
+  base_low = base_color.strip().lower()
+  for other in base_colors:
+    if other.strip().lower() == base_low:
+      continue
+    e_other = get_color_circle(other)
+    pair_opts.append({
+        "value": f"{base_color} + {other}",
+        "label": f"{e_base}{e_other} {base_color} + {other}",
+    })
+  return single_opt, pair_opts
+
+
 def generate_color_combinations(colors_list):
-  """
-  Принимает список базовых цветов товара (например: ['Черный', 'Песочный', 'Красный', ...]).
-  Если цветов 2 и более — автоматически формирует пары сочетаний с эмодзи-кружочками.
-  Если цвет 1 — возвращает его как одиночный вариант.
-  """
   cleaned = []
   seen = set()
   for c in colors_list or []:
@@ -330,7 +362,6 @@ def generate_color_combinations(colors_list):
     c = cleaned[0]
     return [{"value": c, "label": f"{get_color_circle(c)} {c}"}]
 
-  # Если в списке переданы уже готовые пары вида "Черный + Красный"
   if any("+" in c for c in cleaned):
     result = []
     for combo_str in cleaned:
@@ -349,7 +380,6 @@ def generate_color_combinations(colors_list):
         })
     return result
 
-  # Автоматический подбор уникальных пар сочетаний из выбранных цветов
   combos = []
   for c1, c2 in combinations(cleaned, 2):
     e1 = get_color_circle(c1)
@@ -1398,7 +1428,7 @@ def on_cm_edit_field_start(call):
       "variants": (
           "🎛 Введи <b>базовые цвета</b> через запятую (например:"
           " <code>Черный, Песочный, Красный, Сиреневый, Желтый, Серый</code>)"
-          " — сочетания соберутся автоматически — или нажми «⏭ Пропустить»:"
+          " — или нажми «⏭ Пропустить»:"
       ),
       "extra": (
           "💵 Введи <b>доплату в кастоме</b> (число, например <code>0</code>"
@@ -1637,7 +1667,7 @@ def _prompt_cm_variants(chat_id):
       chat_id,
       "🎛 Введи <b>базовые цвета</b> через запятую (например:"
       " <code>Черный, Песочный, Красный, Сиреневый, Желтый, Серый</code>)"
-      " — сочетания соберутся автоматически — или нажми «⏭ Пропустить»:",
+      " или нажми «⏭ Пропустить»:",
       parse_mode="HTML",
       reply_markup=_skip_markup("cm_skip_variants"),
   )
@@ -4545,7 +4575,6 @@ def send_or_edit_admin_prompt(chat_id, message_id, text, reply_markup=None):
 
 def _build_variants_manager_ui(item_id, item, notice=None):
   variants = get_item_color_variants(item_id, item)
-  combos = generate_color_combinations(variants)
   lines = [
       f"🎨 <b>Базовые цвета товара:</b> {escape_html(item.get('name'))}\n"
   ]
@@ -4560,12 +4589,6 @@ def _build_variants_manager_ui(item_id, item, notice=None):
         + escape_html(colors_with_circles)
         + "</b>"
     )
-    if len(combos) > 1:
-      combos_preview = ", ".join(c["label"] for c in combos[:6])
-      more_txt = f" и ещё {len(combos) - 6}" if len(combos) > 6 else ""
-      lines.append(
-          f"Автоподбор пар ({len(combos)}): <b>{escape_html(combos_preview)}{more_txt}</b>"
-      )
   else:
     lines.append("Базовые цвета пока не добавлены.")
 
@@ -4630,7 +4653,7 @@ def admin_variants_delete(call):
     set_item_color_variants(item_id, variants)
     bot.answer_callback_query(call.id, f"Убрал «{removed}»")
     text, markup = _build_variants_manager_ui(
-        item_id, item, notice=f"Удалён цвет: {removed} (сочетания пересобраны)"
+        item_id, item, notice=f"Удалён цвет: {removed}"
     )
     send_or_edit_admin_prompt(
         call.message.chat.id, call.message.message_id, text, markup
@@ -4654,8 +4677,8 @@ def admin_variants_add_prompt(call):
       chat_id,
       call.message.message_id,
       "✍️ Введи один цвет или несколько через запятую (например:"
-      " <code>Черный, Песочный, Красный, Сиреневый, Желтый, Серый</code>) —"
-      " сочетания соберутся автоматически — или нажми «⏭ Пропустить»:",
+      " <code>черный, красный, оранжевый, песочный, зеленый, сиреневый, синий,"
+      " серый</code>) или нажми «⏭ Пропустить»:",
       _skip_markup(f"var_skip_{item_id}"),
   )
 
@@ -4718,7 +4741,7 @@ def admin_variants_save_new(message):
   text, markup = _build_variants_manager_ui(
       item_id,
       item,
-      notice=f"Добавлено цветов: {', '.join(added_names)} (кнопки сочетаний обновлены)",
+      notice=f"Добавлено цветов: {', '.join(added_names)}",
   )
   bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=markup)
 
@@ -5088,7 +5111,7 @@ def open_runes_menu(call):
 def _render_catalog_card(chat_id, message_id, from_user_id, cat_key, index):
   products = load_products()
   cat_items = get_category_items(products, cat_key)
-  markup = telebot.types.InlineKeyboardMarkup()
+  markup = telebot.types.InlineKeyboardMarkup(row_width=2)
 
   if not cat_items:
     text = (
@@ -5134,6 +5157,7 @@ def _render_catalog_card(chat_id, message_id, from_user_id, cat_key, index):
   total_items = len(cat_items)
   index = index % total_items
   item_id, item = cat_items[index]
+  sid = str(item_id)
 
   name = item.get("name", "Товар")
   price = item.get("price")
@@ -5153,31 +5177,36 @@ def _render_catalog_card(chat_id, message_id, from_user_id, cat_key, index):
       else str(item.get("time")).strip()
   )
   current_photo = item.get("photo")
-  raw_variants = get_item_color_variants(item_id, item)
-  combos = generate_color_combinations(raw_variants)
-  allowed_values = {c["value"] for c in combos}
-  chosen_variant = user_selected_colors.get((chat_id, str(item_id)))
-  if chosen_variant and chosen_variant not in allowed_values:
-    chosen_variant = None
+
+  base_colors = get_base_colors_for_item(item_id, item)
+  active_color_key = (chat_id, sid, "active_base")
+  active_base = user_selected_colors.get(active_color_key)
+  if active_base and active_base.lower() not in {
+      c.lower() for c in base_colors
+  }:
+    active_base = None
+    user_selected_colors.pop(active_color_key, None)
+
+  chosen_variant = user_selected_colors.get((chat_id, sid))
 
   material_str = f"🧵 Материал: {material}\n" if material else ""
   meaning_str = f"🔮 Значение: {meaning}\n" if meaning else ""
   price_str = f"💵 Цена: {price} ₽\n" if price is not None else ""
   time_str = f"⏱ Срок изготовления: {time_val}\n" if time_val else ""
 
-  if len(combos) > 1:
-    chosen_label = (
-        next((c["label"] for c in combos if c["value"] == chosen_variant), chosen_variant)
-        if chosen_variant
-        else None
-    )
-    variant_str = (
-        f"🎨 Выбранное сочетание: {chosen_label}\n"
-        if chosen_label
-        else f"🎨 Вариантов сочетаний: {len(combos)}\n"
-    )
-  elif len(combos) == 1:
-    variant_str = f"🎨 Цвет: {combos[0]['label']}\n"
+  if len(base_colors) > 1:
+    if chosen_variant:
+      variant_str = f"🎨 Выбрано: {chosen_variant}\n"
+    elif active_base:
+      variant_str = (
+          f"🎨 Выбран цвет: {get_color_circle(active_base)} {active_base}"
+          " — выбери одиночный или сочетание\n"
+      )
+    else:
+      variant_str = f"🎨 Доступно цветов: {len(base_colors)}\n"
+  elif len(base_colors) == 1:
+    only_c = base_colors[0]
+    variant_str = f"🎨 Цвет: {get_color_circle(only_c)} {only_c}\n"
   else:
     variant_str = ""
 
@@ -5190,47 +5219,111 @@ def _render_catalog_card(chat_id, message_id, from_user_id, cat_key, index):
       f"{time_str}"
   ).rstrip()
 
-  markup = telebot.types.InlineKeyboardMarkup(row_width=2)
+  per_row = 2
+  items_per_page = COMBO_ROWS_PER_PAGE * per_row
 
-  # Кнопки сочетаний цветов — строго по 2 в ряд + пролистывание внизу
-  if len(combos) > 1:
-    per_row = 2
-    items_per_page = COMBO_ROWS_PER_PAGE * per_row
-    total_combo_pages = max(1, math.ceil(len(combos) / items_per_page))
-    page_key = (chat_id, str(item_id))
-    combo_page = user_color_pages.get(page_key, 0)
-    combo_page = max(0, min(combo_page, total_combo_pages - 1))
-    user_color_pages[page_key] = combo_page
+  if len(base_colors) > 1 and active_base:
+    single_opt, pair_opts = build_color_submenu_options(
+        base_colors, active_base
+    )
+    single_picked = chosen_variant == single_opt["value"]
+    single_btn_text = (
+        f"✅ {single_opt['label']}" if single_picked else single_opt["label"]
+    )
+    markup.add(
+        telebot.types.InlineKeyboardButton(
+            single_btn_text,
+            callback_data=f"cpick|{cat_key}|{index}|single",
+        )
+    )
 
-    start_idx = combo_page * items_per_page
-    end_idx = min(start_idx + items_per_page, len(combos))
-    page_combos = combos[start_idx:end_idx]
+    total_pair_pages = max(1, math.ceil(len(pair_opts) / items_per_page))
+    page_key = (chat_id, sid, f"sub_{active_base.lower()}")
+    pair_page = user_color_pages.get(page_key, 0)
+    pair_page = max(0, min(pair_page, total_pair_pages - 1))
+    user_color_pages[page_key] = pair_page
 
-    for row_start in range(0, len(page_combos), per_row):
+    start_idx = pair_page * items_per_page
+    end_idx = min(start_idx + items_per_page, len(pair_opts))
+    page_pairs = pair_opts[start_idx:end_idx]
+
+    for row_start in range(0, len(page_pairs), per_row):
       row_btns = []
-      for offset, c_obj in enumerate(page_combos[row_start : row_start + per_row]):
+      for offset, p_obj in enumerate(page_pairs[row_start : row_start + per_row]):
         global_idx = start_idx + row_start + offset
-        is_picked = c_obj["value"] == chosen_variant
-        btn_text = f"✅ {c_obj['label']}" if is_picked else c_obj["label"]
+        is_picked = p_obj["value"] == chosen_variant
+        btn_text = f"✅ {p_obj['label']}" if is_picked else p_obj["label"]
         row_btns.append(
             telebot.types.InlineKeyboardButton(
                 btn_text,
-                callback_data=f"cpick_{cat_key}_{index}_{global_idx}",
+                callback_data=f"cpick|{cat_key}|{index}|pair_{global_idx}",
             )
         )
       markup.row(*row_btns)
 
-    if total_combo_pages > 1:
-      prev_page = (combo_page - 1) % total_combo_pages
-      next_page = (combo_page + 1) % total_combo_pages
+    if total_pair_pages > 1:
+      prev_page = (pair_page - 1) % total_pair_pages
+      next_page = (pair_page + 1) % total_pair_pages
       markup.row(
           telebot.types.InlineKeyboardButton(
               "⬅️ Назад",
-              callback_data=f"cpage_{cat_key}_{index}_{prev_page}",
+              callback_data=f"cpage|{cat_key}|{index}|sub_{prev_page}",
           ),
           telebot.types.InlineKeyboardButton(
               "Вперед ➡️",
-              callback_data=f"cpage_{cat_key}_{index}_{next_page}",
+              callback_data=f"cpage|{cat_key}|{index}|sub_{next_page}",
+          ),
+      )
+
+    markup.add(
+        telebot.types.InlineKeyboardButton(
+            "🔙 К выбору цвета",
+            callback_data=f"cpick|{cat_key}|{index}|back",
+        )
+    )
+
+  elif len(base_colors) > 1:
+    total_base_pages = max(1, math.ceil(len(base_colors) / items_per_page))
+    page_key = (chat_id, sid, "base")
+    base_page = user_color_pages.get(page_key, 0)
+    base_page = max(0, min(base_page, total_base_pages - 1))
+    user_color_pages[page_key] = base_page
+
+    start_idx = base_page * items_per_page
+    end_idx = min(start_idx + items_per_page, len(base_colors))
+    page_colors = base_colors[start_idx:end_idx]
+
+    for row_start in range(0, len(page_colors), per_row):
+      row_btns = []
+      for offset, c_name in enumerate(
+          page_colors[row_start : row_start + per_row]
+      ):
+        global_idx = start_idx + row_start + offset
+        circle = get_color_circle(c_name)
+        prefix = (
+            "✅ "
+            if chosen_variant and c_name.lower() in chosen_variant.lower()
+            else ""
+        )
+        row_btns.append(
+            telebot.types.InlineKeyboardButton(
+                f"{prefix}{circle} {c_name}",
+                callback_data=f"cpick|{cat_key}|{index}|base_{global_idx}",
+            )
+        )
+      markup.row(*row_btns)
+
+    if total_base_pages > 1:
+      prev_page = (base_page - 1) % total_base_pages
+      next_page = (base_page + 1) % total_base_pages
+      markup.row(
+          telebot.types.InlineKeyboardButton(
+              "⬅️ Назад",
+              callback_data=f"cpage|{cat_key}|{index}|base_{prev_page}",
+          ),
+          telebot.types.InlineKeyboardButton(
+              "Вперед ➡️",
+              callback_data=f"cpage|{cat_key}|{index}|base_{next_page}",
           ),
       )
 
@@ -5307,49 +5400,24 @@ def _render_catalog_card(chat_id, message_id, from_user_id, cat_key, index):
       bot.send_message(chat_id, text, reply_markup=markup)
 
 
-@bot.callback_query_handler(func=lambda call: call.data.startswith("cpage_"))
+@bot.callback_query_handler(func=lambda call: call.data.startswith("cpage|"))
 def on_combo_page_turn(call):
-  rest = call.data.replace("cpage_", "", 1)
-  parts = rest.rsplit("_", 3)
+  parts = call.data.split("|")
   if len(parts) != 4:
     bot.answer_callback_query(call.id)
     return
-  cat_key, idx_str, target_page_str = parts[0], parts[1], parts[3]
-  if not (idx_str.lstrip("-").isdigit() and target_page_str.isdigit()):
+  _, cat_key, idx_str, page_token = parts
+  if not idx_str.lstrip("-").isdigit() or "_" not in page_token:
+    bot.answer_callback_query(call.id)
+    return
+
+  kind, p_str = page_token.split("_", 1)
+  if not p_str.isdigit():
     bot.answer_callback_query(call.id)
     return
 
   index = int(idx_str)
-  target_page = int(target_page_str)
-  products = load_products()
-  cat_items = get_category_items(products, cat_key)
-  if not cat_items:
-    bot.answer_callback_query(call.id)
-    return
-
-  item_id, _ = cat_items[index % len(cat_items)]
-  chat_id = call.message.chat.id
-  user_color_pages[(chat_id, str(item_id))] = max(0, target_page)
-  bot.answer_callback_query(call.id)
-  _render_catalog_card(
-      chat_id, call.message.message_id, call.from_user.id, cat_key, index
-  )
-
-
-@bot.callback_query_handler(func=lambda call: call.data.startswith("cpick_"))
-def on_pick_color_combination(call):
-  rest = call.data.replace("cpick_", "", 1)
-  parts = rest.rsplit("_", 3)
-  if len(parts) != 4:
-    bot.answer_callback_query(call.id)
-    return
-  cat_key, idx_str, c_idx_str = parts[0], parts[1], parts[3]
-  if not (idx_str.lstrip("-").isdigit() and c_idx_str.isdigit()):
-    bot.answer_callback_query(call.id)
-    return
-
-  index = int(idx_str)
-  c_idx = int(c_idx_str)
+  target_page = int(p_str)
   products = load_products()
   cat_items = get_category_items(products, cat_key)
   if not cat_items:
@@ -5357,17 +5425,96 @@ def on_pick_color_combination(call):
     return
 
   item_id, item = cat_items[index % len(cat_items)]
-  combos = generate_color_combinations(get_item_color_variants(item_id, item))
-  if 0 <= c_idx < len(combos):
-    chosen = combos[c_idx]
-    chat_id = call.message.chat.id
-    user_selected_colors[(chat_id, str(item_id))] = chosen["value"]
-    bot.answer_callback_query(call.id, f"Выбрано: {chosen['label']}")
+  sid = str(item_id)
+  chat_id = call.message.chat.id
+
+  if kind == "base":
+    user_color_pages[(chat_id, sid, "base")] = max(0, target_page)
+  elif kind == "sub":
+    active_base = user_selected_colors.get((chat_id, sid, "active_base"))
+    if active_base:
+      user_color_pages[(chat_id, sid, f"sub_{active_base.lower()}")] = max(
+          0, target_page
+      )
+
+  bot.answer_callback_query(call.id)
+  _render_catalog_card(
+      chat_id, call.message.message_id, call.from_user.id, cat_key, index
+  )
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("cpick|"))
+def on_pick_color_combination(call):
+  parts = call.data.split("|")
+  if len(parts) != 4:
+    bot.answer_callback_query(call.id)
+    return
+  _, cat_key, idx_str, action = parts
+  if not idx_str.lstrip("-").isdigit():
+    bot.answer_callback_query(call.id)
+    return
+
+  index = int(idx_str)
+  products = load_products()
+  cat_items = get_category_items(products, cat_key)
+  if not cat_items:
+    bot.answer_callback_query(call.id)
+    return
+
+  item_id, item = cat_items[index % len(cat_items)]
+  sid = str(item_id)
+  chat_id = call.message.chat.id
+  base_colors = get_base_colors_for_item(item_id, item)
+
+  if action == "back":
+    user_selected_colors.pop((chat_id, sid, "active_base"), None)
+    bot.answer_callback_query(call.id)
     _render_catalog_card(
         chat_id, call.message.message_id, call.from_user.id, cat_key, index
     )
-  else:
+    return
+
+  if action.startswith("base_"):
+    c_str = action.replace("base_", "", 1)
+    if c_str.isdigit() and int(c_str) < len(base_colors):
+      picked_base = base_colors[int(c_str)]
+      user_selected_colors[(chat_id, sid, "active_base")] = picked_base
+      user_color_pages[(chat_id, sid, f"sub_{picked_base.lower()}")] = 0
+      bot.answer_callback_query(call.id, f"Цвет: {picked_base}")
+      _render_catalog_card(
+          chat_id, call.message.message_id, call.from_user.id, cat_key, index
+      )
+    else:
+      bot.answer_callback_query(call.id)
+    return
+
+  active_base = user_selected_colors.get((chat_id, sid, "active_base"))
+  if not active_base:
     bot.answer_callback_query(call.id)
+    return
+
+  single_opt, pair_opts = build_color_submenu_options(base_colors, active_base)
+
+  if action == "single":
+    user_selected_colors[(chat_id, sid)] = single_opt["value"]
+    bot.answer_callback_query(call.id, f"Выбрано: {single_opt['label']}")
+    _render_catalog_card(
+        chat_id, call.message.message_id, call.from_user.id, cat_key, index
+    )
+    return
+
+  if action.startswith("pair_"):
+    p_str = action.replace("pair_", "", 1)
+    if p_str.isdigit() and int(p_str) < len(pair_opts):
+      chosen = pair_opts[int(p_str)]
+      user_selected_colors[(chat_id, sid)] = chosen["value"]
+      bot.answer_callback_query(call.id, f"Выбрано: {chosen['label']}")
+      _render_catalog_card(
+          chat_id, call.message.message_id, call.from_user.id, cat_key, index
+      )
+      return
+
+  bot.answer_callback_query(call.id)
 
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith("cat_"))
@@ -5401,8 +5548,12 @@ def add_to_cart(call):
 
   chat_id = call.message.chat.id
   chosen_variant = user_selected_colors.get((chat_id, item_id))
-  combos = generate_color_combinations(get_item_color_variants(item_id, item))
-  allowed_values = {c["value"] for c in combos}
+  base_colors = get_base_colors_for_item(item_id, item)
+  allowed_values = set(base_colors)
+  for bc in base_colors:
+    _, p_opts = build_color_submenu_options(base_colors, bc)
+    for po in p_opts:
+      allowed_values.add(po["value"])
   if chosen_variant and chosen_variant not in allowed_values:
     chosen_variant = None
 
